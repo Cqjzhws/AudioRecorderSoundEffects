@@ -37,7 +37,9 @@ cd tweak
 make package FINALPACKAGE=1
 ```
 
-也可以直接在仓库根目录执行 `make package` 同时构建两个子工程。
+也可以直接在仓库根目录执行 `make package` 同时构建两个子工程。无根（rootless）设备可追加 `THEOS_PACKAGE_SCHEME=rootless`。
+
+产物未签名：App 可用 ldid / AltStore / TrollStore 等方式自签；dylib 依赖越狱环境的 MobileSubstrate（或 ElleKit）。
 
 - App 产物：`.theos/_/Applications/SoundEffects.app`，打包产物为 deb。
 - Tweak 产物：`.theos/_/Library/MobileSubstrate/DynamicLibraries/SoundEffects.dylib` 与 deb。
