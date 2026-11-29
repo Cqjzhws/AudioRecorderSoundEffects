@@ -8,6 +8,10 @@
 static __weak UIView *SFOverlayContentView;
 static UIWindow *SFOverlayCreatedWindow;
 
+@interface SFOverlayManager ()
++ (void)refreshCreatedWindowFrame;
+@end
+
 @implementation SFOverlayManager
 
 + (UIWindow *)presentationWindow {
@@ -71,6 +75,7 @@ static UIWindow *SFOverlayCreatedWindow;
     }
 
     if (SFOverlayCreatedWindow) {
+        [self refreshCreatedWindowFrame];
         return SFOverlayCreatedWindow;
     }
 
@@ -91,6 +96,16 @@ static UIWindow *SFOverlayCreatedWindow;
     if (!window) {
         window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     }
+    CGRect windowFrame = UIScreen.mainScreen.bounds;
+    if (@available(iOS 13.0, *)) {
+        if (activeSceneObject) {
+            CGRect sceneBounds = ((UIWindowScene *)activeSceneObject).coordinateSpace.bounds;
+            if (!CGRectIsEmpty(sceneBounds)) {
+                windowFrame = sceneBounds;
+            }
+        }
+    }
+    window.frame = windowFrame;
     window.windowLevel = UIWindowLevelAlert + 50.0;
     window.backgroundColor = [UIColor clearColor];
     window.opaque = NO;
@@ -98,10 +113,31 @@ static UIWindow *SFOverlayCreatedWindow;
     root.view.backgroundColor = [UIColor clearColor];
     root.view.opaque = NO;
     window.rootViewController = root;
+    root.view.frame = window.bounds;
     window.hidden = NO;
     [window makeKeyAndVisible];
     SFOverlayCreatedWindow = window;
     return window;
+}
+
++ (void)refreshCreatedWindowFrame {
+    UIWindow *window = SFOverlayCreatedWindow;
+    if (!window) {
+        return;
+    }
+    CGRect frame = UIScreen.mainScreen.bounds;
+    if (@available(iOS 13.0, *)) {
+        if (window.windowScene) {
+            CGRect sceneBounds = window.windowScene.coordinateSpace.bounds;
+            if (!CGRectIsEmpty(sceneBounds)) {
+                frame = sceneBounds;
+            }
+        }
+    }
+    if (!CGRectEqualToRect(window.frame, frame)) {
+        window.frame = frame;
+    }
+    window.rootViewController.view.frame = window.bounds;
 }
 
 + (void)showContentView:(UIView *)contentView {
@@ -120,6 +156,7 @@ static UIWindow *SFOverlayCreatedWindow;
         return;
     }
     if (window == SFOverlayCreatedWindow) {
+        [self refreshCreatedWindowFrame];
         window.hidden = NO;
     }
 
@@ -128,7 +165,12 @@ static UIWindow *SFOverlayCreatedWindow;
         [previous removeFromSuperview];
     }
 
-    contentView.frame = window.bounds;
+    CGRect contentBounds = window.bounds;
+    if (CGRectIsEmpty(contentBounds)) {
+        contentBounds = UIScreen.mainScreen.bounds;
+        window.frame = contentBounds;
+    }
+    contentView.frame = contentBounds;
     contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                    UIViewAutoresizingFlexibleHeight;
     SFOverlayContentView = contentView;

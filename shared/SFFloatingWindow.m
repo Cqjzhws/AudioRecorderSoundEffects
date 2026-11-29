@@ -10,6 +10,7 @@
 @interface SFFloatingWindow ()
 @property (nonatomic, strong) UIView *floatingButton;
 @property (nonatomic, assign) CGPoint lastPanCenter;
+- (void)refreshWindowFrame;
 @end
 
 @implementation SFFloatingWindow
@@ -29,20 +30,39 @@
         if (!shared) {
             shared = [[SFFloatingWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
         }
+        [shared refreshWindowFrame];
         shared.windowLevel = UIWindowLevelAlert + 100.0;
         shared.backgroundColor = [UIColor clearColor];
         shared.opaque = NO;
         shared.rootViewController = [[UIViewController alloc] init];
         shared.rootViewController.view.backgroundColor = [UIColor clearColor];
         shared.rootViewController.view.opaque = NO;
+        shared.rootViewController.view.frame = shared.bounds;
     });
     return shared;
 }
 
+- (void)refreshWindowFrame {
+    CGRect frame = UIScreen.mainScreen.bounds;
+    if (@available(iOS 13.0, *)) {
+        if (self.windowScene) {
+            CGRect sceneBounds = self.windowScene.coordinateSpace.bounds;
+            if (!CGRectIsEmpty(sceneBounds)) {
+                frame = sceneBounds;
+            }
+        }
+    }
+    if (!CGRectEqualToRect(self.frame, frame)) {
+        self.frame = frame;
+    }
+    self.rootViewController.view.frame = self.bounds;
+}
+
 - (void)showFloatingButton {
+    [self refreshWindowFrame];
     if (!self.floatingButton) {
         CGFloat size = 56.0;
-        CGRect screen = UIScreen.mainScreen.bounds;
+        CGRect screen = self.bounds;
         UIView *button = [[UIView alloc] initWithFrame:CGRectMake(CGRectGetWidth(screen) - size - 12.0,
                                                                    CGRectGetMidY(screen) - size / 2.0,
                                                                    size, size)];
@@ -75,6 +95,12 @@
         [button addGestureRecognizer:pan];
 
         [self addSubview:button];
+    } else {
+        CGFloat half = self.floatingButton.bounds.size.width / 2.0;
+        CGPoint center = self.floatingButton.center;
+        center.x = MAX(half + 4.0, MIN(CGRectGetWidth(self.bounds) - half - 4.0, center.x));
+        center.y = MAX(half + 4.0, MIN(CGRectGetHeight(self.bounds) - half - 4.0, center.y));
+        self.floatingButton.center = center;
     }
     self.floatingButton.hidden = NO;
     self.hidden = NO;
