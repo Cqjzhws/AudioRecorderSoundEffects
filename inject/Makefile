@@ -22,12 +22,13 @@ SoundEffectsInject_FILES = Inject.m \
     ../shared/SFOverlayManager.m \
     ../shared/SFLog.m \
     ../shared/SFAudioQueueProcessor.m \
+    ../shared/SFAVPlayerProcessor.m \
     ../shared/fishhook/fishhook.c \
     ../shared/SFEngineInjector.m \
     ../shared/SFFloatingWindow.m \
     ../shared/SFUIKitUtil.m
 
-SoundEffectsInject_FRAMEWORKS = UIKit AVFoundation AudioToolbox CoreAudio CoreGraphics
+SoundEffectsInject_FRAMEWORKS = UIKit AVFoundation AudioToolbox MediaToolbox CoreMedia CoreAudio CoreGraphics
 SoundEffectsInject_CFLAGS = -fobjc-arc -I../shared
 SoundEffectsInject_LDFLAGS = -undefined dynamic_lookup
 

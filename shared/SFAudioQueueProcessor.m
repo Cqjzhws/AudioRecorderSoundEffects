@@ -20,6 +20,7 @@
 #import <unistd.h>
 #import "SFEffectSettings.h"
 #import "SFLog.h"
+#import "SFAVPlayerProcessor.h"
 #include "fishhook/fishhook.h"
 
 #define SF_AQ_MAX_STATES 2
@@ -885,6 +886,10 @@ static void SFExceptionHandler(NSException *exception) {
 + (NSString *)realtimeStatusText {
     if (![SFEffectSettings sharedSettings].applyToPlayback) {
         return @"已关闭";
+    }
+    NSString *avStatus = [SFAVPlayerProcessor statusText];
+    if (avStatus && ![avStatus isEqualToString:@"已关闭"]) {
+        return avStatus;
     }
     if (!gOriginalEnqueue || !gOriginalStart) {
         return [NSString stringWithFormat:@"直通：符号 %d/4", gBoundSymbols];
