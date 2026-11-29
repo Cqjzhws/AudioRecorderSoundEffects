@@ -70,7 +70,7 @@ static NSHashTable *SFInjectedEngines;
     } @catch (__unused NSException *exception) {
         // Fall back to the host app's original wiring if the chain cannot be
         // inserted with the requested format.
-        [[SFEffectChain sharedChain] applySettings];
+        [SFEffectChain applyAllSettings];
         [engine connect:source to:mixer format:format];
     } @finally {
         SFInjectorConnecting = NO;

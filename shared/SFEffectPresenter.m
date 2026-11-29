@@ -11,6 +11,7 @@
 #import "SFDelayPanel.h"
 #import "SFEffectChain.h"
 #import "SFOverlayManager.h"
+#import "SFAuditionEngine.h"
 
 @implementation SFEffectPresenter
 
@@ -22,6 +23,8 @@
         });
         return;
     }
+
+    [[SFAuditionEngine sharedEngine] play];
 
     SFEffectPanel *panel = [self panelForType:type];
     if (!panel) {
@@ -53,7 +56,7 @@
     panel.onApply = ^{
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         [settings setEnabled:YES forType:type];
-        [[SFEffectChain sharedChain] applySettings];
+        [SFEffectChain applyAllSettings];
         [SFOverlayManager close];
     };
 

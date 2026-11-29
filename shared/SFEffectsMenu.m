@@ -8,6 +8,7 @@
 #import "SFEffectSettings.h"
 #import "SFOverlayManager.h"
 #import "SFTheme.h"
+#import "SFAuditionEngine.h"
 
 @interface SFEffectsMenuView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIView *card;
@@ -137,16 +138,19 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
 
+    [titles addObject:@"试听（播放/暂停）"];
+    [actions addObject:^{
+        [[SFAuditionEngine sharedEngine] togglePlayback];
+    }];
+
     if (bufferEditHandler) {
         [titles addObject:@"淡入"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditFadeIn);
-            [SFOverlayManager close];
         }];
         [titles addObject:@"淡出"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditFadeOut);
-            [SFOverlayManager close];
         }];
     }
 
@@ -159,7 +163,6 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [titles addObject:@"静音"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditMute);
-            [SFOverlayManager close];
         }];
     }
 
@@ -180,7 +183,6 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [titles addObject:@"插入静音"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditInsertSilence);
-            [SFOverlayManager close];
         }];
     }
 

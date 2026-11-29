@@ -7,11 +7,13 @@
 #import "SFTheme.h"
 #import "SFEffectChain.h"
 #import "SFEffectSettings.h"
+#import "SFAuditionEngine.h"
 
 @interface SFEffectPanel ()
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *cancelButton;
 @property (nonatomic, strong) UIButton *applyButton;
+@property (nonatomic, strong) UIButton *auditionButton;
 @property (nonatomic, assign) CGFloat panelHeight;
 @property (nonatomic, strong) NSDictionary *snapshot;
 @end
@@ -55,6 +57,14 @@
         [_applyButton addTarget:self action:@selector(applyTapped)
                forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_applyButton];
+
+        _auditionButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_auditionButton setTitle:@"试听" forState:UIControlStateNormal];
+        [_auditionButton setTitleColor:[SFTheme accentColor] forState:UIControlStateNormal];
+        _auditionButton.titleLabel.font = [UIFont systemFontOfSize:12.0];
+        [_auditionButton addTarget:self action:@selector(auditionTapped)
+                  forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_auditionButton];
     }
     return self;
 }
@@ -69,11 +79,24 @@
     CGFloat buttonY = self.bounds.size.height - 38.0;
     self.cancelButton.frame = CGRectMake(20, buttonY, 100, 32);
     self.applyButton.frame = CGRectMake(self.bounds.size.width - 120, buttonY, 100, 32);
+    self.auditionButton.frame = CGRectMake((self.bounds.size.width - 96) / 2.0, buttonY, 96, 32);
+    [self updateAuditionTitle];
     [self layoutContent];
 }
 
 - (void)layoutContent {
     // override
+}
+
+- (void)updateAuditionTitle {
+    BOOL playing = [[SFAuditionEngine sharedEngine] isPlaying];
+    [self.auditionButton setTitle:(playing ? @"暂停试听" : @"试听")
+                         forState:UIControlStateNormal];
+}
+
+- (void)auditionTapped {
+    [[SFAuditionEngine sharedEngine] togglePlayback];
+    [self updateAuditionTitle];
 }
 
 - (NSDictionary *)initialSnapshot {
@@ -82,12 +105,12 @@
 
 - (void)restoreInitialSettings {
     [[SFEffectSettings sharedSettings] restoreSnapshot:self.snapshot];
-    [[SFEffectChain sharedChain] applySettings];
+    [SFEffectChain applyAllSettings];
 }
 
 - (void)markEffectEdited:(SFEffectType)type {
     [[SFEffectSettings sharedSettings] setEnabled:YES forType:type];
-    [[SFEffectChain sharedChain] applySettings];
+    [SFEffectChain applyAllSettings];
 }
 
 - (void)cancelTapped {

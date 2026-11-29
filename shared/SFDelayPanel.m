@@ -46,7 +46,7 @@
             [fresh setDelayValue:kSFDelayDefaults[i] atIndex:i];
             [sliders[i] setValueSilently:kSFDelayDefaults[i]];
         }
-        [[SFEffectChain sharedChain] applySettings];
+        [SFEffectChain applyAllSettings];
     }
     return self;
 }

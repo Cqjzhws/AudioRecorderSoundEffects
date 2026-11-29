@@ -50,7 +50,7 @@
         SFEffectSettings *fresh = [SFEffectSettings sharedSettings];
         fresh.pitchCents = kSFPitchDefault;
         [self updateValueLabel];
-        [[SFEffectChain sharedChain] applySettings];
+        [SFEffectChain applyAllSettings];
     }
     return self;
 }

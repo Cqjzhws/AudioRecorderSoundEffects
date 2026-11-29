@@ -4,6 +4,7 @@
 //
 
 #import "SFOverlayManager.h"
+#import "SFAuditionEngine.h"
 
 static __weak UIView *SFOverlayContentView;
 static UIWindow *SFOverlayCreatedWindow;
@@ -189,6 +190,7 @@ static UIWindow *SFOverlayCreatedWindow;
         });
         return;
     }
+    [[SFAuditionEngine sharedEngine] pause];
     UIView *content = SFOverlayContentView;
     SFOverlayContentView = nil;
     if (!content) {

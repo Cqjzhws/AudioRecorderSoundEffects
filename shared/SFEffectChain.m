@@ -51,7 +51,15 @@ enum { SFNewTimePitchPitch = 1 };
 @property (nonatomic, weak, readwrite) AVAudioEngine *attachedEngine;
 @end
 
+static NSHashTable *SFEffectChainInstances;
+
 @implementation SFEffectChain
+
++ (void)applyAllSettings {
+    for (SFEffectChain *chain in SFEffectChainInstances.allObjects) {
+        [chain applySettings];
+    }
+}
 
 + (instancetype)sharedChain {
     static SFEffectChain *shared;
@@ -67,6 +75,11 @@ enum { SFNewTimePitchPitch = 1 };
     if (self) {
         _sampleRate = 44100.0;
         [self buildUnits];
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            SFEffectChainInstances = [NSHashTable weakObjectsHashTable];
+        });
+        [SFEffectChainInstances addObject:self];
     }
     return self;
 }

@@ -73,7 +73,7 @@
         }
         fresh.eqGlobalGain = 0.0f;
         [sliders[0] setValueSilently:0.0f];
-        [[SFEffectChain sharedChain] applySettings];
+        [SFEffectChain applyAllSettings];
     }
     return self;
 }

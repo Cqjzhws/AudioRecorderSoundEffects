@@ -32,6 +32,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)sharedChain;
 
+// Applies SFEffectSettings to every live chain (host injection + built-in audition).
++ (void)applyAllSettings;
+
 // Attaches all effect nodes to an engine. Safe to call more than once.
 - (void)attachToEngine:(AVAudioEngine *)engine;
 

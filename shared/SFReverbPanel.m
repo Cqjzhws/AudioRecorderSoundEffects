@@ -69,7 +69,7 @@
             [fresh setReverbValue:kSFReverbDefaults[i] atIndex:i];
             [sliders[i] setValueSilently:kSFReverbDefaults[i]];
         }
-        [[SFEffectChain sharedChain] applySettings];
+        [SFEffectChain applyAllSettings];
     }
     return self;
 }
