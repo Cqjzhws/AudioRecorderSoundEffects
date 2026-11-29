@@ -6,11 +6,10 @@
 #import <math.h>
 #import "SFFloatingWindow.h"
 #import "SFEffectsMenu.h"
-#import "SFAuditionEngine.h"
 #import "SFOverlayManager.h"
 #import "SFLog.h"
 
-static NSString *const SFBuildTag = @"v3.7-1130";
+static NSString *const SFBuildTag = @"v3.8-1130";
 static NSString *const SFFloatingDefaultsSuite = @"com.trae.soundeffects.overlay";
 static NSString *const SFFloatingXRatioKey = @"SFButtonXRatio";
 static NSString *const SFFloatingYRatioKey = @"SFButtonYRatio";
@@ -332,9 +331,7 @@ static const CGFloat SFFloatingButtonSize = 58.0;
 
 - (void)openEffectsMenuWithReason:(NSString *)reason {
     SFLog(@"open menu reason=%@", reason);
-    [SFEffectsMenu toggleWithBufferEditHandler:^(SFBufferEdit edit) {
-        [[SFAuditionEngine sharedEngine] applyBufferEdit:edit];
-    }];
+    [SFEffectsMenu toggleWithBufferEditHandler:nil];
     // Keep the button above any newly added overlay content.
     [SFOverlayManager registerFloatingButton:self.floatingButton];
 }

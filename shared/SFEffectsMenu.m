@@ -10,7 +10,6 @@
 #import "SFOverlayManager.h"
 #import "SFTheme.h"
 #import "SFLog.h"
-#import "SFAuditionEngine.h"
 #import "SFAudioQueueProcessor.h"
 
 @interface SFEffectsMenuView : UIView <UIGestureRecognizerDelegate>
@@ -224,13 +223,8 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 
 + (NSString *)statusText {
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-    SFAuditionEngine *audition = [SFAuditionEngine sharedEngine];
-    return [NSString stringWithFormat:@"应用到播放：%@    试听：%@\n静音：%@   淡入：%@   淡出：%@\n当前预设：%@",
+    return [NSString stringWithFormat:@"应用到播放：%@\n当前预设：%@",
             [SFAudioQueueProcessor realtimeStatusText],
-            audition.isPlaying ? @"播放中" : @"停止",
-            audition.muted ? @"开" : @"关",
-            audition.fadeInApplied ? @"已应用" : @"未应用",
-            audition.fadeOutApplied ? @"已应用" : @"未应用",
             settings.eqPresetName ?: @"Flat"];
 }
 
@@ -243,7 +237,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
-    SFLog(@"effects menu build v3.7-1130 open");
+    SFLog(@"effects menu build v3.8-1130 open");
     __block SFEffectsMenuView *menu = nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
@@ -256,19 +250,6 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         BOOL on = settings.applyToPlayback;
         [menu setApplyOn:on];
         [menu showFeedback:(on ? @"应用到播放：开" : @"应用到播放：关")];
-        [menu updateStatusText:[self statusText]];
-    }];
-
-    [titles addObject:@"试听（播放/暂停）"];
-    [actions addObject:^{
-        [[SFAuditionEngine sharedEngine] togglePlayback];
-        [menu showFeedback:([[SFAuditionEngine sharedEngine] isPlaying] ? @"试听：播放" : @"试听：暂停")];
-        [menu updateStatusText:[self statusText]];
-    }];
-    [titles addObject:@"重置试听"];
-    [actions addObject:^{
-        [[SFAuditionEngine sharedEngine] resetAuditionBuffer];
-        [menu showFeedback:@"试听已重置"];
         [menu updateStatusText:[self statusText]];
     }];
 

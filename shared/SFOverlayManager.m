@@ -4,7 +4,6 @@
 //
 
 #import "SFOverlayManager.h"
-#import "SFAuditionEngine.h"
 #import "SFLog.h"
 
 static __weak UIView *SFOverlayContentView;
@@ -190,7 +189,6 @@ static __weak UIView *SFCurrentHostView;
         });
         return;
     }
-    [[SFAuditionEngine sharedEngine] pause];
     UIView *content = SFOverlayContentView;
     SFOverlayContentView = nil;
     if (!content) {

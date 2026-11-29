@@ -11,7 +11,6 @@
 #import "SFDelayPanel.h"
 #import "SFEffectChain.h"
 #import "SFOverlayManager.h"
-#import "SFAuditionEngine.h"
 #import "SFLog.h"
 
 @implementation SFEffectPresenter
@@ -26,7 +25,6 @@
     }
 
     SFLog(@"present panel type=%ld", (long)type);
-    [[SFAuditionEngine sharedEngine] play];
 
     SFEffectPanel *panel = [self panelForType:type];
     if (!panel) {

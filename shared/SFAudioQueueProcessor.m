@@ -22,9 +22,9 @@
 #import "SFLog.h"
 #include "fishhook/fishhook.h"
 
-#define SF_AQ_MAX_STATES 4
+#define SF_AQ_MAX_STATES 2
 #define SF_AQ_MAX_FRAMES 32768
-#define SF_AQ_MAX_CHANNELS 2
+#define SF_AQ_MAX_CHANNELS 8
 #define SF_EQ_BANDS 10
 #define SF_COMB_COUNT 4
 #define SF_ALLPASS_COUNT 2
@@ -126,6 +126,13 @@ static volatile int gLastStep;
 static mach_timebase_info_data_t gTimebase;
 static int gCrashFD = -1;
 static volatile int gHooksAvailable = 0;
+static volatile int gBoundSymbols = 0;
+static volatile int gLastFormatID = 0;
+static volatile int gLastFormatBits = 0;
+static volatile int gLastFormatChannels = 0;
+static volatile int gLastFormatPlanar = 0;
+static volatile int gLastFormatAttempted = 0;
+static volatile int gLastFormatSupported = 0;
 #define SF_AQ_TIMEOUT_US 50000ULL
 
 static OSStatus (*gOriginalEnqueue)(AudioQueueRef, AudioQueueBufferRef, UInt32, const AudioStreamPacketDescription *);
@@ -163,17 +170,18 @@ static BOOL SFIsSupportedFormat(AudioStreamBasicDescription asbd) {
     if (asbd.mSampleRate < 8000.0 || asbd.mSampleRate > 192000.0) return NO;
     if (asbd.mChannelsPerFrame < 1 || asbd.mChannelsPerFrame > SF_AQ_MAX_CHANNELS) return NO;
     if (asbd.mFramesPerPacket != 1) return NO;
-    if (asbd.mBytesPerFrame == 0) return NO;
-    UInt32 expected = asbd.mChannelsPerFrame * (asbd.mBitsPerChannel / 8);
+    if (asbd.mBitsPerChannel == 0) return NO;
+    BOOL planar = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    UInt32 expected = planar
+        ? (asbd.mBitsPerChannel / 8)
+        : asbd.mChannelsPerFrame * (asbd.mBitsPerChannel / 8);
     if (asbd.mBytesPerFrame != expected) return NO;
-    if (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) return NO;
     if (asbd.mFormatFlags & kAudioFormatFlagIsFloat) {
-        return asbd.mBitsPerChannel == 32 &&
-               (asbd.mFormatFlags & kAudioFormatFlagIsPacked) != 0;
+        return asbd.mBitsPerChannel == 32 || asbd.mBitsPerChannel == 64;
     }
     if (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) {
-        return (asbd.mBitsPerChannel == 16 || asbd.mBitsPerChannel == 32) &&
-               (asbd.mFormatFlags & kAudioFormatFlagIsPacked) != 0;
+        return asbd.mBitsPerChannel == 16 || asbd.mBitsPerChannel == 24 ||
+               asbd.mBitsPerChannel == 32;
     }
     return NO;
 }
@@ -327,78 +335,109 @@ static void SFApplySettingsToState(SF_AQState *state) {
     }
 }
 
+static float SFReadSample(const uint8_t *pointer, UInt32 bits, BOOL isFloat) {
+    if (isFloat) {
+        if (bits == 32) {
+            float value = 0;
+            memcpy(&value, pointer, sizeof(value));
+            return value;
+        }
+        if (bits == 64) {
+            double value = 0;
+            memcpy(&value, pointer, sizeof(value));
+            return (float)value;
+        }
+        return 0.0f;
+    }
+    if (bits == 16) {
+        int16_t value = 0;
+        memcpy(&value, pointer, sizeof(value));
+        return (float)value / 32768.0f;
+    }
+    if (bits == 24) {
+        uint32_t value = (uint32_t)pointer[0] |
+                         ((uint32_t)pointer[1] << 8) |
+                         ((uint32_t)pointer[2] << 16);
+        if (value & 0x800000u) value |= 0xFF000000u;
+        return (float)((int32_t)value) / 8388608.0f;
+    }
+    if (bits == 32) {
+        int32_t value = 0;
+        memcpy(&value, pointer, sizeof(value));
+        return (float)((double)value / 2147483648.0);
+    }
+    return 0.0f;
+}
+
+static void SFWriteSample(uint8_t *pointer, float value, UInt32 bits, BOOL isFloat) {
+    if (isFloat) {
+        if (bits == 32) {
+            memcpy(pointer, &value, sizeof(value));
+        } else if (bits == 64) {
+            double wide = (double)value;
+            memcpy(pointer, &wide, sizeof(wide));
+        }
+        return;
+    }
+    value = SFClamp(value, -1.0f, 1.0f);
+    if (bits == 16) {
+        int16_t sample = (int16_t)(value * 32767.0f);
+        memcpy(pointer, &sample, sizeof(sample));
+    } else if (bits == 24) {
+        int32_t sample = (int32_t)(value * 8388607.0f);
+        pointer[0] = (uint8_t)(sample & 0xff);
+        pointer[1] = (uint8_t)((sample >> 8) & 0xff);
+        pointer[2] = (uint8_t)((sample >> 16) & 0xff);
+    } else if (bits == 32) {
+        int32_t sample = (int32_t)((double)value * 2147483647.0);
+        memcpy(pointer, &sample, sizeof(sample));
+    }
+}
+
 static BOOL SFReadBufferToFloat(SF_AQState *state, AudioQueueBufferRef buffer, UInt32 frames) {
     const AudioStreamBasicDescription asbd = state->asbd;
     const UInt32 channels = state->channels;
-    const void *data = buffer->mAudioData;
-    if (!data || channels == 0) return NO;
+    const uint8_t *base = (const uint8_t *)buffer->mAudioData;
+    if (!base || channels == 0) return NO;
 
-    if ((asbd.mFormatFlags & kAudioFormatFlagIsFloat) && asbd.mBitsPerChannel == 32) {
-        const float *src = (const float *)data;
+    BOOL planar = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    BOOL isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    UInt32 bytes = asbd.mBitsPerChannel / 8;
+    if (bytes == 0) return NO;
+
+    for (UInt32 c = 0; c < channels; c++) {
+        float *destination = state->planes[c];
         for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < channels; c++) {
-                state->planes[c][i] = src[i * channels + c];
-            }
+            size_t offset = planar
+                ? ((size_t)c * frames + i) * bytes
+                : ((size_t)i * channels + c) * bytes;
+            destination[i] = SFReadSample(base + offset, asbd.mBitsPerChannel, isFloat);
         }
-        return YES;
     }
-    if ((asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) && asbd.mBitsPerChannel == 16) {
-        const int16_t *src = (const int16_t *)data;
-        for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < channels; c++) {
-                state->planes[c][i] = (float)src[i * channels + c] / 32768.0f;
-            }
-        }
-        return YES;
-    }
-    if ((asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) && asbd.mBitsPerChannel == 32) {
-        const int32_t *src = (const int32_t *)data;
-        for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < channels; c++) {
-                state->planes[c][i] = (float)((double)src[i * channels + c] / 2147483648.0);
-            }
-        }
-        return YES;
-    }
-    return NO;
+    return YES;
 }
 
 static BOOL SFWriteFloatToBuffer(SF_AQState *state, AudioQueueBufferRef buffer, UInt32 frames) {
     const AudioStreamBasicDescription asbd = state->asbd;
     const UInt32 channels = state->channels;
-    void *data = buffer->mAudioData;
-    if (!data || channels == 0) return NO;
+    uint8_t *base = (uint8_t *)buffer->mAudioData;
+    if (!base || channels == 0) return NO;
 
-    if ((asbd.mFormatFlags & kAudioFormatFlagIsFloat) && asbd.mBitsPerChannel == 32) {
-        float *dst = (float *)data;
+    BOOL planar = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    BOOL isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    UInt32 bytes = asbd.mBitsPerChannel / 8;
+    if (bytes == 0) return NO;
+
+    for (UInt32 c = 0; c < channels; c++) {
+        const float *source = state->planes[c];
         for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < channels; c++) {
-                dst[i * channels + c] = state->planes[c][i];
-            }
+            size_t offset = planar
+                ? ((size_t)c * frames + i) * bytes
+                : ((size_t)i * channels + c) * bytes;
+            SFWriteSample(base + offset, source[i], asbd.mBitsPerChannel, isFloat);
         }
-        return YES;
     }
-    if ((asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) && asbd.mBitsPerChannel == 16) {
-        int16_t *dst = (int16_t *)data;
-        for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < channels; c++) {
-                float v = SFClamp(state->planes[c][i], -1.0f, 1.0f);
-                dst[i * channels + c] = (int16_t)(v * 32767.0f);
-            }
-        }
-        return YES;
-    }
-    if ((asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) && asbd.mBitsPerChannel == 32) {
-        int32_t *dst = (int32_t *)data;
-        for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < channels; c++) {
-                float v = SFClamp(state->planes[c][i], -1.0f, 1.0f);
-                dst[i * channels + c] = (int32_t)((double)v * 2147483647.0);
-            }
-        }
-        return YES;
-    }
-    return NO;
+    return YES;
 }
 
 static inline float SFBiquadProcess(SFBiquadState *state, const SFBiquadCoeff *coeff, float x) {
@@ -615,7 +654,13 @@ static SF_AQState *SFPrepareState(AudioQueueRef queue) {
         return NULL;
     }
     SFLogFormat(asbd, "start");
-    if (!SFIsSupportedFormat(asbd)) {
+    gLastFormatAttempted = 1;
+    gLastFormatID = (int)asbd.mFormatID;
+    gLastFormatBits = (int)asbd.mBitsPerChannel;
+    gLastFormatChannels = (int)asbd.mChannelsPerFrame;
+    gLastFormatPlanar = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 1 : 0;
+    gLastFormatSupported = SFIsSupportedFormat(asbd) ? 1 : 0;
+    if (!gLastFormatSupported) {
         SFLog(@"AQ unsupported format -> enqueue passthrough");
         return NULL;
     }
@@ -823,15 +868,16 @@ static void SFExceptionHandler(NSException *exception) {
             {"AudioQueueSetProperty", (void *)SFSetPropertyHook, (void **)&gOriginalSetProperty}
         };
         rebind_symbols(bindings, sizeof(bindings) / sizeof(bindings[0]));
-        if (gOriginalEnqueue && gOriginalStart && gOriginalDispose && gOriginalSetProperty) {
-            gHooksAvailable = 1;
-            SFLog(@"AQ fishhook installed (app Mach-O only) enqueue=%p start=%p dispose=%p setprop=%p",
-                  gOriginalEnqueue, gOriginalStart, gOriginalDispose, gOriginalSetProperty);
-        } else {
-            gHooksAvailable = 0;
-            SFLog(@"AQ fishhook could not rebind all symbols; takeover abandoned (no inline hook) enq=%p start=%p dis=%p set=%p",
-                  gOriginalEnqueue, gOriginalStart, gOriginalDispose, gOriginalSetProperty);
-        }
+        int bound = 0;
+        if (gOriginalEnqueue) bound++;
+        if (gOriginalStart) bound++;
+        if (gOriginalDispose) bound++;
+        if (gOriginalSetProperty) bound++;
+        gBoundSymbols = bound;
+        gHooksAvailable = (gOriginalEnqueue && gOriginalStart);
+        SFLog(@"AQ fishhook bound %d/4 symbols (enq=%p start=%p dis=%p set=%p) takeover=%s",
+              bound, gOriginalEnqueue, gOriginalStart, gOriginalDispose,
+              gOriginalSetProperty, gHooksAvailable ? "enabled" : "abandoned");
         [self startStatsTimer];
     });
 }
@@ -840,24 +886,42 @@ static void SFExceptionHandler(NSException *exception) {
     if (![SFEffectSettings sharedSettings].applyToPlayback) {
         return @"已关闭";
     }
-    if (!gHooksAvailable) {
-        return @"直通";
+    if (!gOriginalEnqueue || !gOriginalStart) {
+        return [NSString stringWithFormat:@"直通：符号 %d/4", gBoundSymbols];
     }
     BOOL anyState = NO;
-    BOOL anyPermanent = NO;
     BOOL anyOn = NO;
     BOOL anyGray = NO;
+    int permanentReason = 0;
     for (int i = 0; i < SF_AQ_MAX_STATES; i++) {
         SF_AQState *state = __atomic_load_n(&gStates[i], __ATOMIC_ACQUIRE);
         if (!state) continue;
         anyState = YES;
-        if (__atomic_load_n(&state->permanentBypass, __ATOMIC_ACQUIRE)) anyPermanent = YES;
+        if (__atomic_load_n(&state->permanentBypass, __ATOMIC_ACQUIRE)) {
+            permanentReason = __atomic_load_n(&state->bypassReason, __ATOMIC_RELAXED);
+        }
         if (__atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE)) anyOn = YES;
         if (__atomic_load_n(&state->grayFramesRemaining, __ATOMIC_ACQUIRE) > 0) anyGray = YES;
     }
-    if (anyPermanent) return @"已停用";
-    if (!anyState || !anyOn || anyGray) return @"直通";
-    return @"打开";
+    if (permanentReason) {
+        if (permanentReason == SF_AQ_REASON_TIMEOUT) return @"已停用：回调超时";
+        if (permanentReason == SF_AQ_REASON_GRAY_FAILED) return @"已停用：自检失败";
+        return @"已停用：处理失败";
+    }
+    if (anyGray) return @"直通：灰度自检中";
+    if (anyOn && anyState) return @"打开";
+    if (anyState && !anyOn) return @"直通：无已启用效果";
+    if (gLastFormatAttempted && !gLastFormatSupported) {
+        NSString *detail = @"格式不支持";
+        if (gLastFormatID != kAudioFormatLinearPCM) {
+            detail = @"直通：非 PCM";
+        } else {
+            detail = [NSString stringWithFormat:@"直通：格式不支持（%@%dbit/%dch）",
+                      gLastFormatPlanar ? @"planar " : @"", gLastFormatBits, gLastFormatChannels];
+        }
+        return detail;
+    }
+    return @"直通：等待 AudioQueueStart";
 }
 
 static NSTimer *gStatsTimer;

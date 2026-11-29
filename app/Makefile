@@ -23,7 +23,6 @@ SoundEffects_FILES = ../shared/SFAvailabilityShim.m \
     ../shared/SFEffectsMenu.m \
     ../shared/SFOverlayManager.m \
     ../shared/SFLog.m \
-    ../shared/SFAuditionEngine.m \
     ../shared/SFUIKitUtil.m
 
 SoundEffects_FRAMEWORKS = UIKit AVFoundation AudioToolbox CoreAudio CoreGraphics

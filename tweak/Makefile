@@ -22,7 +22,6 @@ SoundEffects_FILES = ../shared/SFAvailabilityShim.m \
     ../shared/SFEffectsMenu.m \
     ../shared/SFOverlayManager.m \
     ../shared/SFLog.m \
-    ../shared/SFAuditionEngine.m \
     ../shared/SFEngineInjector.m \
     ../shared/SFFloatingWindow.m \
     ../shared/SFUIKitUtil.m

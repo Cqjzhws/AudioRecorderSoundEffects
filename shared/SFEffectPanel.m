@@ -7,14 +7,12 @@
 #import "SFTheme.h"
 #import "SFEffectChain.h"
 #import "SFEffectSettings.h"
-#import "SFAuditionEngine.h"
 #import "SFAudioQueueProcessor.h"
 
 @interface SFEffectPanel ()
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *cancelButton;
 @property (nonatomic, strong) UIButton *applyButton;
-@property (nonatomic, strong) UIButton *auditionButton;
 @property (nonatomic, strong) UISwitch *applySwitch;
 @property (nonatomic, strong) UILabel *applyLabel;
 @property (nonatomic, strong) UILabel *applyStatusLabel;
@@ -73,13 +71,6 @@
                forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_applyButton];
 
-        _auditionButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        [_auditionButton setTitle:@"试听" forState:UIControlStateNormal];
-        [_auditionButton setTitleColor:[SFTheme accentColor] forState:UIControlStateNormal];
-        _auditionButton.titleLabel.font = [UIFont systemFontOfSize:12.0];
-        [_auditionButton addTarget:self action:@selector(auditionTapped)
-                  forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:_auditionButton];
 
     }
     return self;
@@ -98,28 +89,18 @@
     CGFloat buttonY = self.bounds.size.height - 38.0;
     self.cancelButton.frame = CGRectMake(20, buttonY, 100, 32);
     self.applyButton.frame = CGRectMake(self.bounds.size.width - 120, buttonY, 100, 32);
-    self.auditionButton.frame = CGRectMake((self.bounds.size.width - 96) / 2.0, buttonY, 96, 32);
     CGFloat switchY = self.bounds.size.height - 70.0;
-    self.applyLabel.frame = CGRectMake(self.bounds.size.width - 186, switchY + 4, 82, 18);
-    self.applySwitch.center = CGPointMake(self.bounds.size.width - 82, switchY + 15);
-    self.applyStatusLabel.frame = CGRectMake(self.bounds.size.width - 62, switchY + 4, 54, 18);
-    [self updateAuditionTitle];
+    self.applyLabel.frame = CGRectMake(12, switchY + 3, 64, 18);
+    self.applySwitch.center = CGPointMake(100, switchY + 15);
+    self.applyStatusLabel.frame = CGRectMake(132, switchY + 1,
+                                             self.bounds.size.width - 144, 28);
+    self.applyStatusLabel.numberOfLines = 2;
+    self.applyStatusLabel.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightMedium];
     [self layoutContent];
 }
 
 - (void)layoutContent {
     // override
-}
-
-- (void)updateAuditionTitle {
-    BOOL playing = [[SFAuditionEngine sharedEngine] isPlaying];
-    [self.auditionButton setTitle:(playing ? @"暂停试听" : @"试听")
-                         forState:UIControlStateNormal];
-}
-
-- (void)auditionTapped {
-    [[SFAuditionEngine sharedEngine] togglePlayback];
-    [self updateAuditionTitle];
 }
 
 - (void)applySwitchChanged:(UISwitch *)sender {
