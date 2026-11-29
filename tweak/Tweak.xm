@@ -47,7 +47,7 @@ static void SFShowFloatingButton(void) {
 %end
 
 %ctor {
-    SFLog(@"tweak ctor build v3.6-1130 pid=%d", getpid());
+    SFLog(@"tweak ctor build v3.7-1130 pid=%d", getpid());
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil

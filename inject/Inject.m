@@ -80,7 +80,7 @@ static void SFInjectShowFloatingButton(void) {
 
 __attribute__((constructor))
 static void SFInjectInitialize(void) {
-    SFLog(@"inject ctor build v3.6-1130 pid=%d", getpid());
+    SFLog(@"inject ctor build v3.7-1130 pid=%d", getpid());
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidBecomeActiveNotification

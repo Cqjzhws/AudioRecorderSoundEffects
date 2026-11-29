@@ -6,6 +6,7 @@
 #import "SFEffectsMenu.h"
 #import "SFEffectPresenter.h"
 #import "SFEffectSettings.h"
+#import "SFEffectChain.h"
 #import "SFOverlayManager.h"
 #import "SFTheme.h"
 #import "SFLog.h"
@@ -20,9 +21,14 @@
 @property (nonatomic, strong) UIButton *cancelButton;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *feedbackLabel;
+@property (nonatomic, strong) UILabel *applyValueLabel;
+@property (nonatomic, copy) NSString *(^statusProvider)(void);
+@property (nonatomic, strong) NSTimer *statusTimer;
 - (instancetype)initWithTitles:(NSArray<NSString *> *)titles;
 - (void)updateStatusText:(NSString *)text;
 - (void)showFeedback:(NSString *)text;
+- (void)setApplyOn:(BOOL)on;
+- (void)startStatusTimer;
 @end
 
 static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
@@ -83,6 +89,17 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
             [button addTarget:self
                        action:@selector(itemTapped:)
              forControlEvents:UIControlEventTouchUpInside];
+            if (i == 0) {
+                button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+                button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+                _applyValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+                _applyValueLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+                _applyValueLabel.textColor = [SFTheme accentColor];
+                _applyValueLabel.textAlignment = NSTextAlignmentRight;
+                _applyValueLabel.userInteractionEnabled = NO;
+                _applyValueLabel.text = @"关";
+                [button addSubview:_applyValueLabel];
+            }
             [_card addSubview:button];
             [_itemButtons addObject:button];
         }
@@ -123,6 +140,9 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         button.frame = CGRectMake(0, headerHeight + statusHeight + itemHeight * i,
                                   cardWidth, itemHeight);
     }
+    if (self.itemButtons.count > 0 && self.applyValueLabel) {
+        self.applyValueLabel.frame = CGRectMake(0, 0, cardWidth - 16, itemHeight);
+    }
     self.cancelButton.frame = CGRectMake(0, headerHeight + statusHeight +
                                          itemHeight * self.titles.count,
                                          cardWidth, cancelHeight);
@@ -152,6 +172,35 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 
 - (void)updateStatusText:(NSString *)text {
     self.statusLabel.text = text;
+}
+
+- (void)setApplyOn:(BOOL)on {
+    self.applyValueLabel.text = on ? @"开" : @"关";
+}
+
+- (void)startStatusTimer {
+    [self.statusTimer invalidate];
+    self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                        target:self
+                                                      selector:@selector(refreshStatus)
+                                                      userInfo:nil
+                                                       repeats:YES];
+}
+
+- (void)refreshStatus {
+    if (self.statusProvider) {
+        self.statusLabel.text = self.statusProvider();
+    }
+}
+
+- (void)removeFromSuperview {
+    [self.statusTimer invalidate];
+    self.statusTimer = nil;
+    [super removeFromSuperview];
+}
+
+- (void)dealloc {
+    [self.statusTimer invalidate];
 }
 
 - (void)showFeedback:(NSString *)text {
@@ -194,10 +243,21 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
-    SFLog(@"effects menu build v3.6-1130 open");
+    SFLog(@"effects menu build v3.7-1130 open");
     __block SFEffectsMenuView *menu = nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
+
+    [titles addObject:@"应用到播放"];
+    [actions addObject:^{
+        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+        settings.applyToPlayback = !settings.applyToPlayback;
+        [SFEffectChain applyAllSettings];
+        BOOL on = settings.applyToPlayback;
+        [menu setApplyOn:on];
+        [menu showFeedback:(on ? @"应用到播放：开" : @"应用到播放：关")];
+        [menu updateStatusText:[self statusText]];
+    }];
 
     [titles addObject:@"试听（播放/暂停）"];
     [actions addObject:^{
@@ -265,7 +325,14 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 
     menu = [[SFEffectsMenuView alloc] initWithTitles:titles];
     SFVisibleEffectsMenu = menu;
+    [menu setApplyOn:[SFEffectSettings sharedSettings].applyToPlayback];
+    menu.statusProvider = ^NSString *{
+        return [SFEffectsMenu statusText];
+    };
     [menu updateStatusText:[self statusText]];
+    [menu startStatusTimer];
+    SFLog(@"effects menu item count=%lu first=%@ all=%@", (unsigned long)titles.count,
+          titles.firstObject, titles);
     menu.onSelect = ^(NSUInteger index) {
         if (index < actions.count) {
             actions[index]();
