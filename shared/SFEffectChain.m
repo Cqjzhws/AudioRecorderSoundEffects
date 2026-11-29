@@ -105,7 +105,7 @@ enum { SFNewTimePitchPitch = 1 };
     }
     if (!self.reverbUnit) {
         self.reverbFallbackUnit = [[AVAudioUnitReverb alloc] init];
-        self.reverbFallbackUnit.loadFactoryPreset = AVAudioUnitReverbPresetMediumHall;
+        [self.reverbFallbackUnit loadFactoryPreset:AVAudioUnitReverbPresetMediumHall];
         self.reverbFallbackUnit.wetDryMix = 0.0f;
     }
 

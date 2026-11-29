@@ -18,18 +18,15 @@
     static SFFloatingWindow *shared;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        UIWindowScene *windowScene = nil;
         if (@available(iOS 13.0, *)) {
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                 if ([scene isKindOfClass:[UIWindowScene class]]) {
-                    windowScene = (UIWindowScene *)scene;
+                    shared = [[SFFloatingWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
                     break;
                 }
             }
         }
-        if (windowScene) {
-            shared = [[SFFloatingWindow alloc] initWithWindowScene:windowScene];
-        } else {
+        if (!shared) {
             shared = [[SFFloatingWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
         }
         shared.windowLevel = UIWindowLevelAlert + 1;

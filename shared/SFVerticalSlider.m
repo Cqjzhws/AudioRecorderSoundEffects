@@ -20,7 +20,6 @@
         _caption = [caption copy];
         _minimumValue = 0.0f;
         _maximumValue = 1.0f;
-        _value = 0.0f;
 
         _slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 110, 20)];
         _slider.minimumTrackTintColor = [SFTheme sliderTrack];

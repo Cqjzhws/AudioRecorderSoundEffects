@@ -19,7 +19,7 @@ typedef NS_ENUM(NSInteger, SFEffectType) {
 
 // 10 parametric bands, exactly the frequencies shown in the original EQ panel.
 extern const float kSFEQBandFrequencies[10];
-extern NSString *const kSFEQBandCaptions[11];
+extern NSString * _Nonnull const kSFEQBandCaptions[11];
 
 // Original EQ slider range: min -24 dB / max +24 dB / default 0.
 extern const float kSFEQGainMin;
@@ -34,11 +34,11 @@ extern const float kSFPitchDefault;
 extern const float kSFReverbMins[6];
 extern const float kSFReverbMaxs[6];
 extern const float kSFReverbDefaults[6];
-extern NSString *const kSFReverbCaptions[6];
+extern NSString * _Nonnull const kSFReverbCaptions[6];
 
 // Delay sliders (valueID 0..3) as laid out by ARDelayView.
 extern const float kSFDelayDefaults[4];
-extern NSString *const kSFDelayCaptions[4];
+extern NSString * _Nonnull const kSFDelayCaptions[4];
 
 @interface SFEffectSettings : NSObject
 

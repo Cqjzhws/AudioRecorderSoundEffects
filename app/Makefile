@@ -5,7 +5,8 @@ include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = SoundEffects
 
-SoundEffects_FILES = main.m \
+SoundEffects_FILES = ../shared/SFAvailabilityShim.m \
+    main.m \
     SFAppDelegate.m \
     SFViewController.m \
     ../shared/SFEffectSettings.m \
@@ -25,6 +26,5 @@ SoundEffects_FILES = main.m \
 SoundEffects_FRAMEWORKS = UIKit AVFoundation AudioToolbox CoreAudio CoreGraphics
 SoundEffects_CFLAGS = -fobjc-arc -I../shared
 SoundEffects_RESOURCE_DIRS = Resources
-SoundEffects_RESOURCE_FILES = Resources/Sounds/AR_Beep.caf Resources/Sounds/notif.caf Resources/Sounds/warning.caf
 
 include $(THEOS_MAKE_PATH)/application.mk

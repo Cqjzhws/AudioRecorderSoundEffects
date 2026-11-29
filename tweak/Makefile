@@ -6,7 +6,8 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = SoundEffects
 
-SoundEffects_FILES = Tweak.xm \
+SoundEffects_FILES = ../shared/SFAvailabilityShim.m \
+    Tweak.xm \
     ../shared/SFEffectSettings.m \
     ../shared/SFEffectPresets.m \
     ../shared/SFEffectChain.m \

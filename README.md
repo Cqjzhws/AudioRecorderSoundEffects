@@ -18,7 +18,8 @@ shared/     App 与 dylib 共用的效果引擎和面板 UI
 app/        独立 App（Theos application）
   Resources/Sounds    原版 CAF 音效（AR_Beep / notif / warning）
   Resources/AUPresets 原版音色预设（Accordion / Piano / Trombone，随包保留，不参与效果链）
-tweak/      可注入的 dylib（Theos tweak）
+tweak/      可注入的 dylib（Theos tweak，依赖 CydiaSubstrate/ElleKit）
+inject/     无 Substrate 依赖的可注入 dylib（运行时 swizzle，适合 TrollFools/ESign 等）
 assets/ported/  从 .tipa 中直接复制出来的原始音效资源
 docs/PORTING.md 逐项逆向结果
 ```
@@ -32,17 +33,22 @@ docs/PORTING.md 逐项逆向结果
 cd app
 make package FINALPACKAGE=1
 
-# 可注入 dylib
+# 可注入 dylib（越狱 tweak，依赖 Substrate）
 cd tweak
 make package FINALPACKAGE=1
+
+# 无 Substrate 依赖的 dylib（任意 dylib 注入工具）
+cd inject
+make
 ```
 
 也可以直接在仓库根目录执行 `make package` 同时构建两个子工程。无根（rootless）设备可追加 `THEOS_PACKAGE_SCHEME=rootless`。
 
-产物未签名：App 可用 ldid / AltStore / TrollStore 等方式自签；dylib 依赖越狱环境的 MobileSubstrate（或 ElleKit）。
+App 二进制会用 ldid 做 ad-hoc 签名；装到非越狱设备仍需 AltStore/Sideloadly 等重新签名。`tweak/` 的 dylib 需要 MobileSubstrate（或 ElleKit）；`inject/` 的 dylib 不依赖 Substrate。
 
-- App 产物：`.theos/_/Applications/SoundEffects.app`，打包产物为 deb。
+- App 产物：`.theos/_/Applications/SoundEffects.app`，可自行压成 IPA。
 - Tweak 产物：`.theos/_/Library/MobileSubstrate/DynamicLibraries/SoundEffects.dylib` 与 deb。
+- Inject 产物：`inject/.theos/obj/debug/SoundEffectsInject.dylib`。
 - 本仓库只包含源码与原始音效资源，不附带预编译二进制；需要在装有 Theos 的 macOS / Linux 环境自行构建。
 
 ## 使用
@@ -58,7 +64,8 @@ make package FINALPACKAGE=1
 
 ### 可注入 dylib
 
-- 安装 deb 后重启（或 `killall -9 SpringBoard`）。
+- `tweak/`：安装 deb 后重启（或 `killall -9 SpringBoard`），依赖 Substrate/ElleKit。
+- `inject/`：把 `SoundEffectsInject.dylib` 注入目标 App 即可，不依赖 Substrate，注入工具需自行处理签名。
 - 任意 App 内会出现可拖动的「音效」悬浮按钮，点开就是同一套面板。
 - 对使用 `AVAudioEngine` 的 App，自动把输出链路改成：
   `原节点 -> EQ -> Pitch -> Reverb2 -> Delay -> mainMixerNode`。
