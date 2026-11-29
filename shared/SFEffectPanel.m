@@ -1,0 +1,108 @@
+//
+//  SFEffectPanel.m
+//  AudioRecorderSoundEffects
+//
+
+#import "SFEffectPanel.h"
+#import "SFTheme.h"
+#import "SFEffectChain.h"
+#import "SFEffectSettings.h"
+
+@interface SFEffectPanel ()
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UIButton *cancelButton;
+@property (nonatomic, strong) UIButton *applyButton;
+@property (nonatomic, assign) CGFloat panelHeight;
+@property (nonatomic, strong) NSDictionary *snapshot;
+@end
+
+@implementation SFEffectPanel
+
+- (instancetype)initWithTitle:(NSString *)title panelHeight:(CGFloat)panelHeight {
+    self = [super initWithFrame:CGRectZero];
+    if (self) {
+        _panelHeight = panelHeight;
+        _snapshot = [[SFEffectSettings sharedSettings] snapshot];
+
+        self.backgroundColor = [SFTheme panelBackground];
+        self.layer.cornerRadius = 14.0;
+        self.layer.masksToBounds = YES;
+        self.layer.borderWidth = 0.5;
+        self.layer.borderColor = [SFTheme panelBorder].CGColor;
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _titleLabel.text = title;
+        _titleLabel.textColor = [SFTheme titleColor];
+        _titleLabel.font = [SFTheme titleFont];
+        _titleLabel.textAlignment = NSTextAlignmentCenter;
+        [self addSubview:_titleLabel];
+
+        _cancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_cancelButton setTitle:@"取消" forState:UIControlStateNormal];
+        [_cancelButton setTitleColor:[UIColor colorWithWhite:0.65 alpha:1.0]
+                            forState:UIControlStateNormal];
+        _cancelButton.titleLabel.font = [SFTheme buttonFont];
+        _cancelButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        [_cancelButton addTarget:self action:@selector(cancelTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_cancelButton];
+
+        _applyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_applyButton setTitle:@"应用" forState:UIControlStateNormal];
+        [_applyButton setTitleColor:[SFTheme accentColor] forState:UIControlStateNormal];
+        _applyButton.titleLabel.font = [SFTheme buttonFont];
+        _applyButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
+        [_applyButton addTarget:self action:@selector(applyTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_applyButton];
+    }
+    return self;
+}
+
+- (CGRect)contentRect {
+    return CGRectMake(0, 30.0, self.bounds.size.width, self.bounds.size.height - 74.0);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.titleLabel.frame = CGRectMake(12, 9, self.bounds.size.width - 24, 18);
+    CGFloat buttonY = self.bounds.size.height - 38.0;
+    self.cancelButton.frame = CGRectMake(20, buttonY, 100, 32);
+    self.applyButton.frame = CGRectMake(self.bounds.size.width - 120, buttonY, 100, 32);
+    [self layoutContent];
+}
+
+- (void)layoutContent {
+    // override
+}
+
+- (NSDictionary *)initialSnapshot {
+    return self.snapshot;
+}
+
+- (void)restoreInitialSettings {
+    [[SFEffectSettings sharedSettings] restoreSnapshot:self.snapshot];
+    [[SFEffectChain sharedChain] applySettings];
+}
+
+- (void)markEffectEdited:(SFEffectType)type {
+    [[SFEffectSettings sharedSettings] setEnabled:YES forType:type];
+    [[SFEffectChain sharedChain] applySettings];
+}
+
+- (void)cancelTapped {
+    [self restoreInitialSettings];
+    if (self.onCancel) {
+        self.onCancel();
+    }
+}
+
+- (void)applyTapped {
+    // Panels have already pushed every edit into the units for live preview;
+    // "Apply" simply keeps the edited state enabled.
+    if (self.onApply) {
+        self.onApply();
+    }
+}
+
+@end

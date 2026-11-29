@@ -1,0 +1,9 @@
+Package: com.trae.soundeffects
+Name: SoundEffects
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Port of the AudioRecorder 6.0.3 sound effects (10-band parametric EQ, pitch, reverb2, delay) as a floating panel plus AVAudioEngine injection.
+Maintainer: trae
+Author: trae
+Section: Tweaks
+Depends: mobilesubstrate
