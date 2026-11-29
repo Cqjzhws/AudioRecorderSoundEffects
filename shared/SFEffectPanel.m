@@ -14,8 +14,6 @@
 @property (nonatomic, strong) UIButton *cancelButton;
 @property (nonatomic, strong) UIButton *applyButton;
 @property (nonatomic, strong) UIButton *auditionButton;
-@property (nonatomic, strong) UISwitch *applySwitch;
-@property (nonatomic, strong) UILabel *applyLabel;
 @property (nonatomic, assign) CGFloat panelHeight;
 @property (nonatomic, strong) NSDictionary *snapshot;
 @end
@@ -68,26 +66,12 @@
                   forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_auditionButton];
 
-        _applyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _applyLabel.text = @"应用到播放";
-        _applyLabel.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
-        _applyLabel.font = [UIFont systemFontOfSize:9.0];
-        _applyLabel.textAlignment = NSTextAlignmentRight;
-        [self addSubview:_applyLabel];
-
-        _applySwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
-        _applySwitch.transform = CGAffineTransformMakeScale(0.7, 0.7);
-        _applySwitch.onTintColor = [SFTheme accentColor];
-        _applySwitch.on = [SFEffectSettings sharedSettings].applyToPlayback;
-        [_applySwitch addTarget:self action:@selector(applySwitchChanged:)
-               forControlEvents:UIControlEventValueChanged];
-        [self addSubview:_applySwitch];
     }
     return self;
 }
 
 - (CGRect)contentRect {
-    return CGRectMake(0, 30.0, self.bounds.size.width, self.bounds.size.height - 100.0);
+    return CGRectMake(0, 30.0, self.bounds.size.width, self.bounds.size.height - 74.0);
 }
 
 - (void)layoutSubviews {
@@ -97,9 +81,6 @@
     self.cancelButton.frame = CGRectMake(20, buttonY, 100, 32);
     self.applyButton.frame = CGRectMake(self.bounds.size.width - 120, buttonY, 100, 32);
     self.auditionButton.frame = CGRectMake((self.bounds.size.width - 96) / 2.0, buttonY, 96, 32);
-    CGFloat switchY = self.bounds.size.height - 70.0;
-    self.applyLabel.frame = CGRectMake(self.bounds.size.width - 156, switchY + 4, 88, 18);
-    self.applySwitch.center = CGPointMake(self.bounds.size.width - 44, switchY + 15);
     [self updateAuditionTitle];
     [self layoutContent];
 }
@@ -119,10 +100,6 @@
     [self updateAuditionTitle];
 }
 
-- (void)applySwitchChanged:(UISwitch *)sender {
-    [SFEffectSettings sharedSettings].applyToPlayback = sender.isOn;
-    [SFEffectChain applyAllSettings];
-}
 
 - (NSDictionary *)initialSnapshot {
     return self.snapshot;

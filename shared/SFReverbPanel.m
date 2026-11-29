@@ -21,7 +21,7 @@
 @implementation SFReverbPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"混响" panelHeight:264.0];
+    self = [super initWithTitle:@"混响" panelHeight:238.0];
     if (self) {
         _presetIndex = 0;
         _presetNames = [[SFEffectChain sharedChain] reverbPresetNames];

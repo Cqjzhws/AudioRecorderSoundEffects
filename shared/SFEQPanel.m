@@ -22,7 +22,7 @@
 @implementation SFEQPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"参数均衡器" panelHeight:264.0];
+    self = [super initWithTitle:@"参数均衡器" panelHeight:238.0];
     if (self) {
         _presetIndex = 0;
 
