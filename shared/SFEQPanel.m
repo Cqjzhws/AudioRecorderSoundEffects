@@ -22,7 +22,7 @@
 @implementation SFEQPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"参数均衡器" panelHeight:238.0];
+    self = [super initWithTitle:@"参数均衡器" panelHeight:264.0];
     if (self) {
         _presetIndex = 0;
 
@@ -136,6 +136,7 @@
 - (void)selectPresetAtIndex:(NSUInteger)index {
     self.presetIndex = index;
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+    settings.eqPresetName = [SFEffectPresets eqPresetTitles][index];
     const float *gains = [SFEffectPresets eqGainsForPresetAtIndex:index];
     for (NSUInteger i = 0; i < 10; i++) {
         [settings setEqGain:gains[i] atIndex:i];

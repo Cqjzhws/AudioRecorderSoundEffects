@@ -18,6 +18,9 @@
 @property (nonatomic, strong) AVAudioFormat *format;
 @property (nonatomic, assign) BOOL prepared;
 @property (nonatomic, assign) BOOL scheduled;
+@property (nonatomic, readwrite) BOOL muted;
+@property (nonatomic, readwrite) BOOL fadeInApplied;
+@property (nonatomic, readwrite) BOOL fadeOutApplied;
 @end
 
 @implementation SFAuditionEngine
@@ -235,6 +238,7 @@
 
     switch (edit) {
         case SFBufferEditFadeIn: {
+            self.fadeInApplied = YES;
             for (UInt32 ch = 0; ch < channels; ch++) {
                 for (AVAudioFrameCount i = 0; i < fadeFrames; i++) {
                     data[ch][i] *= (float)i / (float)MAX(1, fadeFrames - 1);
@@ -243,6 +247,7 @@
             break;
         }
         case SFBufferEditFadeOut: {
+            self.fadeOutApplied = YES;
             for (UInt32 ch = 0; ch < channels; ch++) {
                 for (AVAudioFrameCount i = 0; i < fadeFrames; i++) {
                     AVAudioFrameCount index = frames - fadeFrames + i;
@@ -252,6 +257,7 @@
             break;
         }
         case SFBufferEditMute: {
+            self.muted = YES;
             for (UInt32 ch = 0; ch < channels; ch++) {
                 memset(data[ch], 0, frames * sizeof(float));
             }
@@ -277,6 +283,23 @@
 
     [self scheduleLoop];
     [self.player play];
+}
+
+- (void)resetAuditionBuffer {
+    BOOL wasPlaying = self.player.isPlaying;
+    [self.player stop];
+    self.scheduled = NO;
+    self.muted = NO;
+    self.fadeInApplied = NO;
+    self.fadeOutApplied = NO;
+    AVAudioPCMBuffer *buffer = [self loadTestBuffer];
+    if (buffer) {
+        self.buffer = buffer;
+    }
+    [self scheduleLoop];
+    if (wasPlaying) {
+        [self.player play];
+    }
 }
 
 @end

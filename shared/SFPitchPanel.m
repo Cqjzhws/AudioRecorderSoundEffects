@@ -18,7 +18,7 @@
 @implementation SFPitchPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"变调" panelHeight:196.0];
+    self = [super initWithTitle:@"变调" panelHeight:222.0];
     if (self) {
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
 
@@ -41,7 +41,7 @@
         [self addSubview:_valueLabel];
 
         _noteLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _noteLabel.text = @"实时接管已下线，仅内置试听生效";
+        _noteLabel.text = @"实时路径不含变调，仅内置试听生效";
         _noteLabel.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
         _noteLabel.font = [UIFont systemFontOfSize:8.5];
         _noteLabel.textAlignment = NSTextAlignmentCenter;

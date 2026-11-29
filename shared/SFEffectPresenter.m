@@ -39,7 +39,7 @@
     }
 
     UIView *overlay = [[UIView alloc] initWithFrame:host.bounds];
-    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     CGFloat width = MIN(CGRectGetWidth(host.bounds) - 28.0, 430.0);

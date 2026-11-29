@@ -25,6 +25,11 @@ NS_ASSUME_NONNULL_BEGIN
 // Applies fade in/out, mute or insert-silence to the built-in test audio and
 // restarts playback so the change is immediately audible.
 - (void)applyBufferEdit:(SFBufferEdit)edit;
+- (void)resetAuditionBuffer;
+
+@property (nonatomic, readonly) BOOL muted;
+@property (nonatomic, readonly) BOOL fadeInApplied;
+@property (nonatomic, readonly) BOOL fadeOutApplied;
 
 @end
 

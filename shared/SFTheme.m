@@ -8,11 +8,11 @@
 @implementation SFTheme
 
 + (UIColor *)panelBackground {
-    return [UIColor colorWithRed:0.25 green:0.25 blue:0.25 alpha:0.40];
+    return [UIColor colorWithWhite:0.105 alpha:1.0];
 }
 
 + (UIColor *)panelBorder {
-    return [UIColor colorWithWhite:1.0 alpha:0.08];
+    return [UIColor colorWithWhite:1.0 alpha:0.14];
 }
 
 + (UIColor *)titleColor {

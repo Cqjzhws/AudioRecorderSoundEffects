@@ -4,6 +4,7 @@
 //
 
 #import "SFEffectChain.h"
+#import "SFAudioQueueProcessor.h"
 #import <AudioToolbox/AudioToolbox.h>
 
 // AUNBandEQ parameter ids (same values used by EQView / FreqSlider).
@@ -59,6 +60,7 @@ static NSHashTable *SFEffectChainInstances;
     for (SFEffectChain *chain in SFEffectChainInstances.allObjects) {
         [chain applySettings];
     }
+    [SFAudioQueueProcessor applyCurrentSettings];
 }
 
 + (instancetype)sharedChain {

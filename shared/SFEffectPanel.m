@@ -8,12 +8,19 @@
 #import "SFEffectChain.h"
 #import "SFEffectSettings.h"
 #import "SFAuditionEngine.h"
+#import "SFAudioQueueProcessor.h"
 
 @interface SFEffectPanel ()
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *cancelButton;
 @property (nonatomic, strong) UIButton *applyButton;
 @property (nonatomic, strong) UIButton *auditionButton;
+@property (nonatomic, strong) UISwitch *applySwitch;
+@property (nonatomic, strong) UILabel *applyLabel;
+@property (nonatomic, strong) UILabel *applyStatusLabel;
+@property (nonatomic, strong) NSTimer *applyStatusTimer;
+@property (nonatomic, strong) UIView *footerView;
+@property (nonatomic, strong) UIView *footerSeparator;
 @property (nonatomic, assign) CGFloat panelHeight;
 @property (nonatomic, strong) NSDictionary *snapshot;
 @end
@@ -31,6 +38,14 @@
         self.layer.masksToBounds = YES;
         self.layer.borderWidth = 0.5;
         self.layer.borderColor = [SFTheme panelBorder].CGColor;
+
+        _footerView = [[UIView alloc] initWithFrame:CGRectZero];
+        _footerView.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1.0];
+        [self addSubview:_footerView];
+
+        _footerSeparator = [[UIView alloc] initWithFrame:CGRectZero];
+        _footerSeparator.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+        [self addSubview:_footerSeparator];
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _titleLabel.text = title;
@@ -71,16 +86,23 @@
 }
 
 - (CGRect)contentRect {
-    return CGRectMake(0, 30.0, self.bounds.size.width, self.bounds.size.height - 74.0);
+    return CGRectMake(0, 30.0, self.bounds.size.width, self.bounds.size.height - 100.0);
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.titleLabel.frame = CGRectMake(12, 9, self.bounds.size.width - 24, 18);
+    CGFloat footerTop = self.bounds.size.height - 74.0;
+    self.footerView.frame = CGRectMake(0, footerTop, self.bounds.size.width, 74.0);
+    self.footerSeparator.frame = CGRectMake(0, footerTop, self.bounds.size.width, 0.5);
     CGFloat buttonY = self.bounds.size.height - 38.0;
     self.cancelButton.frame = CGRectMake(20, buttonY, 100, 32);
     self.applyButton.frame = CGRectMake(self.bounds.size.width - 120, buttonY, 100, 32);
     self.auditionButton.frame = CGRectMake((self.bounds.size.width - 96) / 2.0, buttonY, 96, 32);
+    CGFloat switchY = self.bounds.size.height - 70.0;
+    self.applyLabel.frame = CGRectMake(self.bounds.size.width - 186, switchY + 4, 82, 18);
+    self.applySwitch.center = CGPointMake(self.bounds.size.width - 82, switchY + 15);
+    self.applyStatusLabel.frame = CGRectMake(self.bounds.size.width - 62, switchY + 4, 54, 18);
     [self updateAuditionTitle];
     [self layoutContent];
 }
@@ -98,6 +120,28 @@
 - (void)auditionTapped {
     [[SFAuditionEngine sharedEngine] togglePlayback];
     [self updateAuditionTitle];
+}
+
+- (void)applySwitchChanged:(UISwitch *)sender {
+    [SFEffectSettings sharedSettings].applyToPlayback = sender.isOn;
+    [SFEffectChain applyAllSettings];
+    [self updateApplyStatus];
+}
+
+- (void)updateApplyStatus {
+    NSString *status = [SFAudioQueueProcessor realtimeStatusText];
+    self.applyStatusLabel.text = status;
+    if ([status isEqualToString:@"已停用"]) {
+        self.applyStatusLabel.textColor = [UIColor colorWithRed:1.0 green:0.45 blue:0.4 alpha:1.0];
+    } else if ([status isEqualToString:@"打开"]) {
+        self.applyStatusLabel.textColor = [UIColor colorWithRed:0.35 green:0.85 blue:0.5 alpha:1.0];
+    } else {
+        self.applyStatusLabel.textColor = [SFTheme accentColor];
+    }
+}
+
+- (void)dealloc {
+    [self.applyStatusTimer invalidate];
 }
 
 

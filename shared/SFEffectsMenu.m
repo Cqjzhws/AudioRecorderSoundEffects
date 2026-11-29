@@ -10,6 +10,7 @@
 #import "SFTheme.h"
 #import "SFLog.h"
 #import "SFAuditionEngine.h"
+#import "SFAudioQueueProcessor.h"
 
 @interface SFEffectsMenuView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIView *card;
@@ -17,7 +18,11 @@
 @property (nonatomic, copy) void (^onSelect)(NSUInteger index);
 @property (nonatomic, strong) NSMutableArray<UIButton *> *itemButtons;
 @property (nonatomic, strong) UIButton *cancelButton;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UILabel *feedbackLabel;
 - (instancetype)initWithTitles:(NSArray<NSString *> *)titles;
+- (void)updateStatusText:(NSString *)text;
+- (void)showFeedback:(NSString *)text;
 @end
 
 static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
@@ -28,7 +33,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     self = [super initWithFrame:CGRectZero];
     if (self) {
         _titles = [titles copy];
-        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
         UITapGestureRecognizer *tap =
@@ -37,7 +42,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [self addGestureRecognizer:tap];
 
         _card = [[UIView alloc] initWithFrame:CGRectZero];
-        _card.backgroundColor = [UIColor colorWithWhite:0.14 alpha:0.98];
+        _card.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1.0];
         _card.layer.cornerRadius = 14.0;
         _card.layer.masksToBounds = YES;
         _card.layer.borderWidth = 0.5;
@@ -51,6 +56,22 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         header.textAlignment = NSTextAlignmentCenter;
         header.tag = 100;
         [_card addSubview:header];
+
+        _statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _statusLabel.tag = 101;
+        _statusLabel.numberOfLines = 3;
+        _statusLabel.font = [UIFont systemFontOfSize:9.5];
+        _statusLabel.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+        _statusLabel.textAlignment = NSTextAlignmentLeft;
+        [_card addSubview:_statusLabel];
+
+        _feedbackLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _feedbackLabel.tag = 102;
+        _feedbackLabel.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightMedium];
+        _feedbackLabel.textColor = [SFTheme accentColor];
+        _feedbackLabel.textAlignment = NSTextAlignmentRight;
+        _feedbackLabel.alpha = 0.0;
+        [_card addSubview:_feedbackLabel];
 
         _itemButtons = [NSMutableArray array];
         for (NSUInteger i = 0; i < _titles.count; i++) {
@@ -81,23 +102,29 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 - (void)layoutSubviews {
     [super layoutSubviews];
 
-    CGFloat headerHeight = 46.0;
-    CGFloat itemHeight = 46.0;
-    CGFloat cancelHeight = 48.0;
+    CGFloat headerHeight = 40.0;
+    CGFloat statusHeight = 56.0;
+    CGFloat itemHeight = 44.0;
+    CGFloat cancelHeight = 44.0;
     CGFloat cardWidth = MIN(320.0, self.bounds.size.width - 44.0);
-    CGFloat cardHeight = headerHeight + itemHeight * self.titles.count + cancelHeight;
+    CGFloat cardHeight = headerHeight + statusHeight + itemHeight * self.titles.count + cancelHeight;
     self.card.frame = CGRectMake((self.bounds.size.width - cardWidth) / 2.0,
                                  (self.bounds.size.height - cardHeight) / 2.0,
                                  cardWidth, cardHeight);
 
     UIView *header = [self.card viewWithTag:100];
     header.frame = CGRectMake(0, 0, cardWidth, headerHeight);
+    self.statusLabel.frame = CGRectMake(14, headerHeight, cardWidth - 28, statusHeight - 16);
+    self.feedbackLabel.frame = CGRectMake(cardWidth - 160, headerHeight + statusHeight - 18,
+                                          146, 14);
 
     for (NSUInteger i = 0; i < self.itemButtons.count; i++) {
         UIButton *button = self.itemButtons[i];
-        button.frame = CGRectMake(0, headerHeight + itemHeight * i, cardWidth, itemHeight);
+        button.frame = CGRectMake(0, headerHeight + statusHeight + itemHeight * i,
+                                  cardWidth, itemHeight);
     }
-    self.cancelButton.frame = CGRectMake(0, headerHeight + itemHeight * self.titles.count,
+    self.cancelButton.frame = CGRectMake(0, headerHeight + statusHeight +
+                                         itemHeight * self.titles.count,
                                          cardWidth, cancelHeight);
 }
 
@@ -123,9 +150,40 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     [SFOverlayManager close];
 }
 
+- (void)updateStatusText:(NSString *)text {
+    self.statusLabel.text = text;
+}
+
+- (void)showFeedback:(NSString *)text {
+    self.feedbackLabel.text = text;
+    self.feedbackLabel.alpha = 1.0;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(hideFeedback)
+                                               object:nil];
+    [self performSelector:@selector(hideFeedback) withObject:nil afterDelay:1.4];
+}
+
+- (void)hideFeedback {
+    [UIView animateWithDuration:0.2 animations:^{
+        self.feedbackLabel.alpha = 0.0;
+    }];
+}
+
 @end
 
 @implementation SFEffectsMenu
+
++ (NSString *)statusText {
+    SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+    SFAuditionEngine *audition = [SFAuditionEngine sharedEngine];
+    return [NSString stringWithFormat:@"应用到播放：%@    试听：%@\n静音：%@   淡入：%@   淡出：%@\n当前预设：%@",
+            [SFAudioQueueProcessor realtimeStatusText],
+            audition.isPlaying ? @"播放中" : @"停止",
+            audition.muted ? @"开" : @"关",
+            audition.fadeInApplied ? @"已应用" : @"未应用",
+            audition.fadeOutApplied ? @"已应用" : @"未应用",
+            settings.eqPresetName ?: @"Flat"];
+}
 
 + (void)presentFromViewController:(__unused UIViewController *)viewController
                bufferEditHandler:(SFBufferEditHandler)bufferEditHandler {
@@ -136,23 +194,36 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
-    SFLog(@"effects menu build v3.4-1130 open");
+    SFLog(@"effects menu build v3.5-1130 open");
+    __block SFEffectsMenuView *menu = nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
 
     [titles addObject:@"试听（播放/暂停）"];
     [actions addObject:^{
         [[SFAuditionEngine sharedEngine] togglePlayback];
+        [menu showFeedback:([[SFAuditionEngine sharedEngine] isPlaying] ? @"试听：播放" : @"试听：暂停")];
+        [menu updateStatusText:[self statusText]];
+    }];
+    [titles addObject:@"重置试听"];
+    [actions addObject:^{
+        [[SFAuditionEngine sharedEngine] resetAuditionBuffer];
+        [menu showFeedback:@"试听已重置"];
+        [menu updateStatusText:[self statusText]];
     }];
 
     if (bufferEditHandler) {
         [titles addObject:@"淡入"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditFadeIn);
+            [menu showFeedback:@"已应用：淡入"];
+            [menu updateStatusText:[self statusText]];
         }];
         [titles addObject:@"淡出"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditFadeOut);
+            [menu showFeedback:@"已应用：淡出"];
+            [menu updateStatusText:[self statusText]];
         }];
     }
 
@@ -165,6 +236,8 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [titles addObject:@"静音"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditMute);
+            [menu showFeedback:@"已应用：静音"];
+            [menu updateStatusText:[self statusText]];
         }];
     }
 
@@ -185,11 +258,14 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [titles addObject:@"插入静音"];
         [actions addObject:^{
             bufferEditHandler(SFBufferEditInsertSilence);
+            [menu showFeedback:@"已应用：插入静音"];
+            [menu updateStatusText:[self statusText]];
         }];
     }
 
-    SFEffectsMenuView *menu = [[SFEffectsMenuView alloc] initWithTitles:titles];
+    menu = [[SFEffectsMenuView alloc] initWithTitles:titles];
     SFVisibleEffectsMenu = menu;
+    [menu updateStatusText:[self statusText]];
     menu.onSelect = ^(NSUInteger index) {
         if (index < actions.count) {
             actions[index]();
@@ -198,7 +274,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         }
     };
     [SFOverlayManager showContentView:menu];
-    SFLog(@"effects menu attached titles=%@", titles);
+    SFLog(@"effects menu attached titles=%@ status=%@", titles, [self statusText]);
 }
 
 + (void)toggleWithBufferEditHandler:(SFBufferEditHandler)bufferEditHandler {

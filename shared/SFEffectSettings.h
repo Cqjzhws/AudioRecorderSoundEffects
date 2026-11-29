@@ -62,6 +62,11 @@ extern NSString * _Nonnull const kSFDelayCaptions[4];
 // Delay (ids 0..3: Wet/Dry, DelayTime, Feedback, LowCut)
 @property (nonatomic, assign) BOOL delayEnabled;
 
+// Realtime AudioQueue takeover switch (default NO).
+@property (nonatomic, assign) BOOL applyToPlayback;
+// Last applied EQ preset name, shown in the effects menu.
+@property (nonatomic, copy) NSString *eqPresetName;
+
 - (float)delayValueAtIndex:(NSUInteger)index;
 - (void)setDelayValue:(float)value atIndex:(NSUInteger)index;
 
