@@ -8,6 +8,7 @@
 
 static BOOL SFInjectorEnabled = YES;
 static BOOL SFInjectorConnecting = NO;
+static NSHashTable *SFInjectedEngines;
 
 @implementation SFEngineInjector
 
@@ -39,6 +40,13 @@ static BOOL SFInjectorConnecting = NO;
     if (chain.attachedEngine && chain.attachedEngine != engine) {
         return NO;
     }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SFInjectedEngines = [NSHashTable weakObjectsHashTable];
+    });
+    if ([SFInjectedEngines containsObject:engine]) {
+        return NO;
+    }
     return YES;
 }
 
@@ -52,11 +60,13 @@ static BOOL SFInjectorConnecting = NO;
     }
 
     SFInjectorConnecting = YES;
+    BOOL inserted = NO;
     @try {
         [[SFEffectChain sharedChain] connectSource:source
                                           toMixer:mixer
                                            engine:engine
                                            format:format];
+        inserted = YES;
     } @catch (__unused NSException *exception) {
         // Fall back to the host app's original wiring if the chain cannot be
         // inserted with the requested format.
@@ -64,6 +74,13 @@ static BOOL SFInjectorConnecting = NO;
         [engine connect:source to:mixer format:format];
     } @finally {
         SFInjectorConnecting = NO;
+    }
+    if (inserted) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            SFInjectedEngines = [NSHashTable weakObjectsHashTable];
+        });
+        [SFInjectedEngines addObject:engine];
     }
 }
 

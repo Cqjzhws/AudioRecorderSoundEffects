@@ -211,6 +211,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (AVAudioPCMBuffer *)convertFile:(AVAudioFile *)file error:(NSError **)error {
     AVAudioFrameCount frames = (AVAudioFrameCount)MIN(file.length, (AVAudioFramePosition)UINT32_MAX);
+    if (frames == 0) {
+        return nil;
+    }
     AVAudioPCMBuffer *source = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat
                                                             frameCapacity:frames];
     if (![file readIntoBuffer:source error:error]) {

@@ -54,9 +54,9 @@
         }]];
     }
 
-    addEffect(@"变调", SFEffectTypePitch);
     addEffect(@"混响", SFEffectTypeReverb);
     addEffect(@"延迟", SFEffectTypeDelay);
+    addEffect(@"变调", SFEffectTypePitch);
 
     if (bufferEditHandler) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"插入静音"
