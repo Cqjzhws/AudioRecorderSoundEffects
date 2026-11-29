@@ -136,7 +136,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
-    SFLog(@"effects menu build v3.1-1130 open");
+    SFLog(@"effects menu build v3.2-1130 open");
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
 

@@ -22,6 +22,8 @@ SoundEffects_FILES = ../shared/SFAvailabilityShim.m \
     ../shared/SFEffectsMenu.m \
     ../shared/SFOverlayManager.m \
     ../shared/SFLog.m \
+    ../shared/SFAudioQueueProcessor.m \
+    ../shared/fishhook/fishhook.c \
     ../shared/SFAuditionEngine.m \
     ../shared/SFEngineInjector.m \
     ../shared/SFFloatingWindow.m \

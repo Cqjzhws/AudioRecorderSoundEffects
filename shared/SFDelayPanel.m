@@ -15,7 +15,7 @@
 @implementation SFDelayPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"延迟" panelHeight:226.0];
+    self = [super initWithTitle:@"延迟" panelHeight:252.0];
     if (self) {
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         float mins[4] = {0.0f, 0.0f, -100.0f, 10.0f};

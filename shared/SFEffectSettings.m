@@ -62,6 +62,7 @@ NSString *const kSFEQBandCaptions[11] = {
         _pitchEnabled = NO;
         _reverbEnabled = NO;
         _delayEnabled = NO;
+        _applyToPlayback = YES;
     }
     return self;
 }

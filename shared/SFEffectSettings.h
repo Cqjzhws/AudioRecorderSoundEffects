@@ -61,6 +61,9 @@ extern NSString * _Nonnull const kSFDelayCaptions[4];
 
 // Delay (ids 0..3: Wet/Dry, DelayTime, Feedback, LowCut)
 @property (nonatomic, assign) BOOL delayEnabled;
+
+// Realtime AudioQueue takeover switch (default YES).
+@property (nonatomic, assign) BOOL applyToPlayback;
 - (float)delayValueAtIndex:(NSUInteger)index;
 - (void)setDelayValue:(float)value atIndex:(NSUInteger)index;
 
