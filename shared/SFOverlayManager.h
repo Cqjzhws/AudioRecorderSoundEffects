@@ -2,9 +2,8 @@
 //  SFOverlayManager.h
 //  AudioRecorderSoundEffects
 //
-//  Single-window overlay host. Menu and effect panels are added directly as
-//  subviews of a real foreground window, so nothing depends on
-//  presentViewController / a host view controller.
+//  Hosts the floating button, menus and panels as subviews of the host app's
+//  key window (or rootViewController.view as a fallback). No private UIWindow.
 //
 
 #import <UIKit/UIKit.h>
@@ -13,15 +12,18 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface SFOverlayManager : NSObject
 
-// Main-thread only. Returns the key window of a foreground scene, then any
-// visible app window, then a lazily-created overlay window.
-+ (nullable UIWindow *)presentationWindow;
+// Foreground key window if possible, else a visible window's rootViewController.view.
++ (nullable UIView *)hostView;
 
-// Replaces any existing overlay content (menu or panel), so layers never stack.
+// Keeps the floating button on the host view's topmost layer.
++ (void)registerFloatingButton:(UIView *)button;
+
+// Replaces any existing overlay content, inserting it below the floating button.
 + (void)showContentView:(UIView *)contentView;
 
 + (void)close;
 + (BOOL)isOpen;
++ (void)reattachFloatingButton;
 
 @end
 

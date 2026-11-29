@@ -5,140 +5,139 @@
 
 #import "SFOverlayManager.h"
 #import "SFAuditionEngine.h"
+#import "SFLog.h"
 
 static __weak UIView *SFOverlayContentView;
-static UIWindow *SFOverlayCreatedWindow;
-
-@interface SFOverlayManager ()
-+ (void)refreshCreatedWindowFrame;
-@end
+static __weak UIView *SFFloatingButtonView;
+static __weak UIView *SFCurrentHostView;
 
 @implementation SFOverlayManager
 
-+ (UIWindow *)presentationWindow {
++ (NSArray<UIWindow *> *)allWindows {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+            }
+        }
+    }
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (![windows containsObject:window]) {
+            [windows addObject:window];
+        }
+    }
+    return windows;
+}
+
++ (UIWindow *)sceneKeyWindow {
+    if (@available(iOS 13.0, *)) {
+        NSArray<NSNumber *> *states = @[
+            @(UISceneActivationStateForegroundActive),
+            @(UISceneActivationStateForegroundInactive)
+        ];
+        for (NSNumber *stateNumber in states) {
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) {
+                    continue;
+                }
+                UIWindowScene *windowScene = (UIWindowScene *)scene;
+                if (windowScene.activationState != stateNumber.integerValue) {
+                    continue;
+                }
+                for (UIWindow *window in windowScene.windows) {
+                    if (window.isKeyWindow && !window.hidden && window.alpha > 0.01) {
+                        return window;
+                    }
+                }
+            }
+        }
+    }
+    return nil;
+}
+
++ (UIView *)hostView {
     if (![NSThread isMainThread]) {
+        SFLog(@"hostView called off main thread");
         return nil;
     }
 
-    UIWindow *fallback = nil;
-    id activeSceneObject = nil;
+    UIWindow *keyWindow = [self sceneKeyWindow];
+    if (keyWindow) {
+        SFLog(@"host: scene key window %@ level=%.1f bounds=%@",
+              NSStringFromClass(keyWindow.class), keyWindow.windowLevel,
+              NSStringFromCGRect(keyWindow.bounds));
+        return keyWindow;
+    }
 
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) {
-                continue;
-            }
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
-            UISceneActivationState state = windowScene.activationState;
-            if (state != UISceneActivationStateForegroundActive &&
-                state != UISceneActivationStateForegroundInactive) {
-                continue;
-            }
-            if (!activeSceneObject) {
-                activeSceneObject = windowScene;
-            }
-            for (UIWindow *window in windowScene.windows) {
-                if (window.hidden || window.alpha <= 0.01) {
-                    continue;
-                }
-                // Never use our own high-level floating button window as host.
-                if (window.windowLevel > UIWindowLevelAlert) {
-                    continue;
-                }
-                if (window.isKeyWindow) {
-                    return window;
-                }
-                if (!fallback) {
-                    fallback = window;
-                }
-            }
+    UIWindow *appKeyWindow = UIApplication.sharedApplication.keyWindow;
+    if (appKeyWindow && !appKeyWindow.hidden && appKeyWindow.alpha > 0.01) {
+        SFLog(@"host: UIApplication.keyWindow %@ level=%.1f bounds=%@",
+              NSStringFromClass(appKeyWindow.class), appKeyWindow.windowLevel,
+              NSStringFromCGRect(appKeyWindow.bounds));
+        return appKeyWindow;
+    }
+
+    for (UIWindow *window in [self allWindows]) {
+        if (!window.hidden && window.alpha > 0.01) {
+            SFLog(@"host: visible window %@ level=%.1f bounds=%@",
+                  NSStringFromClass(window.class), window.windowLevel,
+                  NSStringFromCGRect(window.bounds));
+            return window;
         }
     }
 
-    if (!fallback) {
-        for (UIWindow *window in UIApplication.sharedApplication.windows) {
-            if (window.hidden || window.alpha <= 0.01) {
-                continue;
-            }
-            if (window.windowLevel > UIWindowLevelAlert) {
-                continue;
-            }
-            if (window.isKeyWindow) {
-                return window;
-            }
-            if (!fallback) {
-                fallback = window;
-            }
+    for (UIWindow *window in [self allWindows]) {
+        if (window.rootViewController.view) {
+            SFLog(@"host fallback: rootViewController.view of %@ bounds=%@",
+                  NSStringFromClass(window.class),
+                  NSStringFromCGRect(window.rootViewController.view.bounds));
+            return window.rootViewController.view;
         }
-    }
-    if (fallback) {
-        return fallback;
     }
 
-    if (SFOverlayCreatedWindow) {
-        [self refreshCreatedWindowFrame];
-        return SFOverlayCreatedWindow;
-    }
-
-    UIWindow *window = nil;
-    if (@available(iOS 13.0, *)) {
-        if (!activeSceneObject) {
-            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-                if ([scene isKindOfClass:[UIWindowScene class]]) {
-                    activeSceneObject = scene;
-                    break;
-                }
-            }
-        }
-        if (activeSceneObject) {
-            window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)activeSceneObject];
-        }
-    }
-    if (!window) {
-        window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    }
-    CGRect windowFrame = UIScreen.mainScreen.bounds;
-    if (@available(iOS 13.0, *)) {
-        if (activeSceneObject) {
-            CGRect sceneBounds = ((UIWindowScene *)activeSceneObject).coordinateSpace.bounds;
-            if (!CGRectIsEmpty(sceneBounds)) {
-                windowFrame = sceneBounds;
-            }
-        }
-    }
-    window.frame = windowFrame;
-    window.windowLevel = UIWindowLevelAlert + 50.0;
-    window.backgroundColor = [UIColor clearColor];
-    window.opaque = NO;
-    UIViewController *root = [[UIViewController alloc] init];
-    root.view.backgroundColor = [UIColor clearColor];
-    root.view.opaque = NO;
-    window.rootViewController = root;
-    root.view.frame = window.bounds;
-    window.hidden = NO;
-    [window makeKeyAndVisible];
-    SFOverlayCreatedWindow = window;
-    return window;
+    SFLog(@"host: none found");
+    return nil;
 }
 
-+ (void)refreshCreatedWindowFrame {
-    UIWindow *window = SFOverlayCreatedWindow;
-    if (!window) {
++ (void)adoptHostIfNeeded:(UIView *)host {
+    if (!host || host == SFCurrentHostView) {
         return;
     }
-    CGRect frame = UIScreen.mainScreen.bounds;
-    if (@available(iOS 13.0, *)) {
-        if (window.windowScene) {
-            CGRect sceneBounds = window.windowScene.coordinateSpace.bounds;
-            if (!CGRectIsEmpty(sceneBounds)) {
-                frame = sceneBounds;
-            }
-        }
+    SFLog(@"host changed: %@ -> %@", NSStringFromClass(SFCurrentHostView.class),
+          NSStringFromClass(host.class));
+    if (SFOverlayContentView) {
+        [SFOverlayContentView removeFromSuperview];
+        SFOverlayContentView = nil;
     }
-    if (!CGRectEqualToRect(window.frame, frame)) {
-        window.frame = frame;
+    SFCurrentHostView = host;
+}
+
++ (void)registerFloatingButton:(UIView *)button {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self registerFloatingButton:button];
+        });
+        return;
     }
-    window.rootViewController.view.frame = window.bounds;
+    if (!button) {
+        return;
+    }
+    SFFloatingButtonView = button;
+    UIView *host = [self hostView];
+    if (!host) {
+        SFLog(@"button attach failed: no host view");
+        return;
+    }
+    [self adoptHostIfNeeded:host];
+
+    if (button.superview != host) {
+        [button removeFromSuperview];
+        [host addSubview:button];
+    }
+    [host bringSubviewToFront:button];
+    SFLog(@"button attached to %@ frame=%@", NSStringFromClass(host.class),
+          NSStringFromCGRect(button.frame));
 }
 
 + (void)showContentView:(UIView *)contentView {
@@ -152,13 +151,14 @@ static UIWindow *SFOverlayCreatedWindow;
         return;
     }
 
-    UIWindow *window = [self presentationWindow];
-    if (!window) {
+    UIView *host = [self hostView];
+    if (!host) {
+        SFLog(@"content attach failed: no host view");
         return;
     }
-    if (window == SFOverlayCreatedWindow) {
-        [self refreshCreatedWindowFrame];
-        window.hidden = NO;
+    [self adoptHostIfNeeded:host];
+    if (SFFloatingButtonView && SFFloatingButtonView.superview != host) {
+        [self registerFloatingButton:SFFloatingButtonView];
     }
 
     UIView *previous = SFOverlayContentView;
@@ -166,21 +166,21 @@ static UIWindow *SFOverlayCreatedWindow;
         [previous removeFromSuperview];
     }
 
-    CGRect contentBounds = window.bounds;
-    if (CGRectIsEmpty(contentBounds)) {
-        contentBounds = UIScreen.mainScreen.bounds;
-        window.frame = contentBounds;
-    }
-    contentView.frame = contentBounds;
+    contentView.frame = host.bounds;
     contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                    UIViewAutoresizingFlexibleHeight;
+    if (SFFloatingButtonView && SFFloatingButtonView.superview == host) {
+        [host insertSubview:contentView belowSubview:SFFloatingButtonView];
+    } else {
+        [host addSubview:contentView];
+    }
     SFOverlayContentView = contentView;
-    [window addSubview:contentView];
-
     contentView.alpha = 0.0;
     [UIView animateWithDuration:0.16 animations:^{
         contentView.alpha = 1.0;
     }];
+    SFLog(@"content attached to %@ frame=%@", NSStringFromClass(host.class),
+          NSStringFromCGRect(contentView.frame));
 }
 
 + (void)close {
@@ -194,23 +194,24 @@ static UIWindow *SFOverlayCreatedWindow;
     UIView *content = SFOverlayContentView;
     SFOverlayContentView = nil;
     if (!content) {
-        if (SFOverlayCreatedWindow) {
-            SFOverlayCreatedWindow.hidden = YES;
-        }
         return;
     }
+    SFLog(@"close overlay content %@", NSStringFromClass(content.class));
     [UIView animateWithDuration:0.14 animations:^{
         content.alpha = 0.0;
     } completion:^(__unused BOOL finished) {
         [content removeFromSuperview];
-        if (!SFOverlayContentView && SFOverlayCreatedWindow) {
-            SFOverlayCreatedWindow.hidden = YES;
-        }
     }];
 }
 
 + (BOOL)isOpen {
     return SFOverlayContentView != nil;
+}
+
++ (void)reattachFloatingButton {
+    if (SFFloatingButtonView) {
+        [self registerFloatingButton:SFFloatingButtonView];
+    }
 }
 
 @end

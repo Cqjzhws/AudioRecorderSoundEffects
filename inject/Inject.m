@@ -8,10 +8,12 @@
 //
 
 #import <UIKit/UIKit.h>
+#import <unistd.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import "SFEngineInjector.h"
 #import "SFFloatingWindow.h"
+#import "SFLog.h"
 
 @interface AVAudioEngine (SFInjection)
 - (void)sf_connect:(AVAudioNode *)node1
@@ -78,6 +80,7 @@ static void SFInjectShowFloatingButton(void) {
 
 __attribute__((constructor))
 static void SFInjectInitialize(void) {
+    SFLog(@"inject ctor build v3.1-1130 pid=%d", getpid());
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidBecomeActiveNotification

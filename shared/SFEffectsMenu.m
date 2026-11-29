@@ -8,6 +8,7 @@
 #import "SFEffectSettings.h"
 #import "SFOverlayManager.h"
 #import "SFTheme.h"
+#import "SFLog.h"
 #import "SFAuditionEngine.h"
 
 @interface SFEffectsMenuView : UIView <UIGestureRecognizerDelegate>
@@ -135,6 +136,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
+    SFLog(@"effects menu build v3.1-1130 open");
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
 
@@ -196,6 +198,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         }
     };
     [SFOverlayManager showContentView:menu];
+    SFLog(@"effects menu attached titles=%@", titles);
 }
 
 + (void)toggleWithBufferEditHandler:(SFBufferEditHandler)bufferEditHandler {

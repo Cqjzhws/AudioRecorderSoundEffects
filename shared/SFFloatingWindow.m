@@ -7,11 +7,40 @@
 #import "SFFloatingWindow.h"
 #import "SFEffectsMenu.h"
 #import "SFAuditionEngine.h"
+#import "SFOverlayManager.h"
+#import "SFLog.h"
 
+static NSString *const SFBuildTag = @"v3.1-1130";
 static NSString *const SFFloatingDefaultsSuite = @"com.trae.soundeffects.overlay";
 static NSString *const SFFloatingXRatioKey = @"SFButtonXRatio";
 static NSString *const SFFloatingYRatioKey = @"SFButtonYRatio";
 static const CGFloat SFFloatingEdgeMargin = 8.0;
+static const CGFloat SFFloatingButtonSize = 58.0;
+
+/// Button subclass that logs hit-testing so we can see whether the host window
+/// actually routes touches to it.
+@interface SFFloatingButtonView : UIView
+@end
+
+@implementation SFFloatingButtonView
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    static NSTimeInterval lastLogTime = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastLogTime > 0.2) {
+        lastLogTime = now;
+        CGRect windowRect = [self convertRect:self.bounds toView:self.window];
+        CGRect hostRect = self.superview ? [self convertRect:self.bounds toView:self.superview] : CGRectZero;
+        SFLog(@"hitTest localPoint=%@ bounds=%@ windowRect=%@ hostRect=%@ hit=%@",
+              NSStringFromCGPoint(point), NSStringFromCGRect(self.bounds),
+              NSStringFromCGRect(windowRect), NSStringFromCGRect(hostRect),
+              hit ? NSStringFromClass(hit.class) : @"nil");
+    }
+    return hit;
+}
+
+@end
 
 @interface SFFloatingWindow ()
 @property (nonatomic, strong) UIView *floatingButton;
@@ -20,9 +49,11 @@ static const CGFloat SFFloatingEdgeMargin = 8.0;
 @property (nonatomic, assign) CGFloat buttonYRatio;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL positionLoaded;
-- (void)refreshWindowFrame;
+@property (nonatomic, strong) NSTimer *keepOnTopTimer;
+- (void)installButtonIfNeeded;
+- (void)refreshHostAndPosition;
 - (void)applySavedPosition;
-- (CGRect)safeButtonRect;
+- (CGRect)safeButtonRectForHost:(UIView *)host;
 - (CGPoint)clampCenter:(CGPoint)center half:(CGFloat)half inRect:(CGRect)rect;
 @end
 
@@ -32,54 +63,186 @@ static const CGFloat SFFloatingEdgeMargin = 8.0;
     static SFFloatingWindow *shared;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        if (@available(iOS 13.0, *)) {
-            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-                if ([scene isKindOfClass:[UIWindowScene class]]) {
-                    shared = [[SFFloatingWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
-                    break;
-                }
-            }
-        }
-        if (!shared) {
-            shared = [[SFFloatingWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        }
-        [shared refreshWindowFrame];
-        shared.windowLevel = UIWindowLevelAlert + 100.0;
-        shared.backgroundColor = [UIColor clearColor];
-        shared.opaque = NO;
-        shared.rootViewController = [[UIViewController alloc] init];
-        shared.rootViewController.view.backgroundColor = [UIColor clearColor];
-        shared.rootViewController.view.opaque = NO;
-        shared.rootViewController.view.frame = shared.bounds;
+        shared = [[SFFloatingWindow alloc] init];
+        SFLog(@"SFFloatingWindow init build=%@ logPaths=%@",
+              SFBuildTag, SFLogFilePaths());
+        [[NSNotificationCenter defaultCenter] addObserver:shared
+                                                 selector:@selector(hostDidChange:)
+                                                     name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:shared
+                                                 selector:@selector(hostDidChange:)
+                                                     name:UIWindowDidBecomeKeyNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:shared
+                                                 selector:@selector(hostDidChange:)
+                                                     name:UIWindowDidResignKeyNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:shared
+                                                 selector:@selector(hostDidChange:)
+                                                     name:UIApplicationDidChangeStatusBarOrientationNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:shared
+                                                 selector:@selector(hostDidChange:)
+                                                     name:UIDeviceOrientationDidChangeNotification
+                                                   object:nil];
+        shared.keepOnTopTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                                 target:shared
+                                                               selector:@selector(keepButtonOnTop)
+                                                               userInfo:nil
+                                                                repeats:YES];
     });
     return shared;
 }
 
-- (void)refreshWindowFrame {
-    CGRect frame = UIScreen.mainScreen.bounds;
-    if (@available(iOS 13.0, *)) {
-        if (self.windowScene) {
-            CGRect sceneBounds = self.windowScene.coordinateSpace.bounds;
-            if (!CGRectIsEmpty(sceneBounds)) {
-                frame = sceneBounds;
-            }
-        }
+- (void)keepButtonOnTop {
+    UIView *host = self.floatingButton.superview;
+    if (host && !self.floatingButton.hidden) {
+        [host bringSubviewToFront:self.floatingButton];
     }
-    if (!CGRectEqualToRect(self.frame, frame)) {
-        self.frame = frame;
-    }
-    self.rootViewController.view.frame = self.bounds;
 }
 
-// The button is always kept fully inside the safe area, at least 8 pt from
-// every edge. Any stored position that falls outside is discarded.
-- (CGRect)safeButtonRect {
-    CGRect available = self.bounds;
+- (void)hostDidChange:(__unused NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self refreshHostAndPosition];
+    });
+}
+
+- (void)showFloatingButton {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showFloatingButton];
+        });
+        return;
+    }
+    [self installButtonIfNeeded];
+    [self refreshHostAndPosition];
+    self.floatingButton.hidden = NO;
+    SFLog(@"showFloatingButton final frame=%@ superview=%@",
+          NSStringFromCGRect(self.floatingButton.frame),
+          NSStringFromClass(self.floatingButton.superview.class));
+}
+
+- (void)hideFloatingButton {
+    self.floatingButton.hidden = YES;
+}
+
+- (void)installButtonIfNeeded {
+    if (self.floatingButton) {
+        return;
+    }
+
+    SFFloatingButtonView *button =
+        [[SFFloatingButtonView alloc] initWithFrame:CGRectMake(0, 0,
+                                                               SFFloatingButtonSize,
+                                                               SFFloatingButtonSize)];
+    button.backgroundColor = [UIColor colorWithWhite:0.16 alpha:0.96];
+    button.layer.cornerRadius = SFFloatingButtonSize / 2.0;
+    button.layer.borderWidth = 0.5;
+    button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    button.layer.shadowColor = [UIColor blackColor].CGColor;
+    button.layer.shadowOpacity = 0.4;
+    button.layer.shadowRadius = 5.0;
+    button.layer.shadowOffset = CGSizeMake(0, 2);
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 10, SFFloatingButtonSize, 20)];
+    title.text = @"音效";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    title.textAlignment = NSTextAlignmentCenter;
+    title.userInteractionEnabled = NO;
+    [button addSubview:title];
+
+    UILabel *version = [[UILabel alloc] initWithFrame:CGRectMake(0, 32, SFFloatingButtonSize, 14)];
+    version.text = SFBuildTag;
+    version.textColor = [UIColor colorWithRed:0.388 green:0.667 blue:0.918 alpha:1.0];
+    version.font = [UIFont systemFontOfSize:7.0 weight:UIFontWeightMedium];
+    version.textAlignment = NSTextAlignmentCenter;
+    version.adjustsFontSizeToFitWidth = YES;
+    version.minimumScaleFactor = 0.5;
+    version.userInteractionEnabled = NO;
+    [button addSubview:version];
+
+    UITapGestureRecognizer *singleTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(primaryTapped)];
+    singleTap.numberOfTapsRequired = 1;
+    [button addGestureRecognizer:singleTap];
+
+    UITapGestureRecognizer *tripleTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(fallbackTapped)];
+    tripleTap.numberOfTapsRequired = 3;
+    [button addGestureRecognizer:tripleTap];
+    [singleTap requireGestureRecognizerToFail:tripleTap];
+
+    UILongPressGestureRecognizer *longPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressed:)];
+    longPress.minimumPressDuration = 0.55;
+    longPress.allowableMovement = 12.0;
+    [button addGestureRecognizer:longPress];
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+    pan.cancelsTouchesInView = NO;
+    [button addGestureRecognizer:pan];
+
+    self.floatingButton = button;
+    [self loadSavedPositionRatios];
+    SFLog(@"button created size=%@", NSStringFromCGSize(button.bounds.size));
+}
+
+- (void)refreshHostAndPosition {
+    if (!self.floatingButton) {
+        return;
+    }
+    UIView *host = [SFOverlayManager hostView];
+    if (!host) {
+        SFLog(@"refreshHost: no host");
+        return;
+    }
+    [SFOverlayManager registerFloatingButton:self.floatingButton];
+    self.lastLayoutSize = host.bounds.size;
+    [self applySavedPosition];
+    SFLog(@"refreshHost done host=%@ bounds=%@ buttonFrame=%@",
+          NSStringFromClass(host.class), NSStringFromCGRect(host.bounds),
+          NSStringFromCGRect(self.floatingButton.frame));
+}
+
+- (NSUserDefaults *)positionDefaults {
+    return [[NSUserDefaults alloc] initWithSuiteName:SFFloatingDefaultsSuite];
+}
+
+- (void)loadSavedPositionRatios {
+    if (self.positionLoaded) {
+        return;
+    }
+    self.positionLoaded = YES;
+    NSUserDefaults *defaults = [self positionDefaults];
+    CGFloat xRatio = [defaults doubleForKey:SFFloatingXRatioKey];
+    CGFloat yRatio = [defaults doubleForKey:SFFloatingYRatioKey];
+    if (xRatio < 0.0 || xRatio > 1.0) {
+        xRatio = 1.0;
+    }
+    if (yRatio < 0.0 || yRatio > 1.0) {
+        yRatio = 0.5;
+    }
+    self.buttonXRatio = xRatio;
+    self.buttonYRatio = yRatio;
+    SFLog(@"loaded ratios x=%.3f y=%.3f", xRatio, yRatio);
+}
+
+- (void)savePositionRatios {
+    NSUserDefaults *defaults = [self positionDefaults];
+    [defaults setDouble:self.buttonXRatio forKey:SFFloatingXRatioKey];
+    [defaults setDouble:self.buttonYRatio forKey:SFFloatingYRatioKey];
+    [defaults synchronize];
+    SFLog(@"saved ratios x=%.3f y=%.3f", self.buttonXRatio, self.buttonYRatio);
+}
+
+- (CGRect)safeButtonRectForHost:(UIView *)host {
+    CGRect available = host.bounds;
     if (available.size.width <= 0.0 || available.size.height <= 0.0) {
         available = UIScreen.mainScreen.bounds;
     }
-    // Guard against a scene/window that reports a larger coordinate space than
-    // the actual display (Stage Manager, compatibility windows, etc.).
     CGSize screenSize = UIScreen.mainScreen.bounds.size;
     CGFloat shortSide = MIN(screenSize.width, screenSize.height);
     CGFloat longSide = MAX(screenSize.width, screenSize.height);
@@ -90,13 +253,13 @@ static const CGFloat SFFloatingEdgeMargin = 8.0;
         available.size.width = MIN(available.size.width, shortSide);
         available.size.height = MIN(available.size.height, longSide);
     }
-    UIEdgeInsets safeInsets = self.safeAreaInsets;
+    UIEdgeInsets safeInsets = host.safeAreaInsets;
     CGFloat top = safeInsets.top + SFFloatingEdgeMargin;
     CGFloat left = safeInsets.left + SFFloatingEdgeMargin;
     CGFloat bottom = safeInsets.bottom + SFFloatingEdgeMargin;
     CGFloat right = safeInsets.right + SFFloatingEdgeMargin;
-    if (available.size.width - left - right < 60.0 ||
-        available.size.height - top - bottom < 60.0) {
+    if (available.size.width - left - right < SFFloatingButtonSize + 16.0 ||
+        available.size.height - top - bottom < SFFloatingButtonSize + 16.0) {
         top = left = bottom = right = SFFloatingEdgeMargin;
     }
     CGRect rect = UIEdgeInsetsInsetRect(available, UIEdgeInsetsMake(top, left, bottom, right));
@@ -124,42 +287,19 @@ static const CGFloat SFFloatingEdgeMargin = 8.0;
     return center;
 }
 
-- (NSUserDefaults *)positionDefaults {
-    return [[NSUserDefaults alloc] initWithSuiteName:SFFloatingDefaultsSuite];
-}
-
-- (void)loadSavedPositionRatios {
-    if (self.positionLoaded) {
-        return;
-    }
-    self.positionLoaded = YES;
-    NSUserDefaults *defaults = [self positionDefaults];
-    CGFloat xRatio = [defaults doubleForKey:SFFloatingXRatioKey];
-    CGFloat yRatio = [defaults doubleForKey:SFFloatingYRatioKey];
-    if (xRatio < 0.0 || xRatio > 1.0) {
-        xRatio = 1.0;
-    }
-    if (yRatio < 0.0 || yRatio > 1.0) {
-        yRatio = 0.5;
-    }
-    self.buttonXRatio = xRatio;
-    self.buttonYRatio = yRatio;
-}
-
-- (void)savePositionRatios {
-    NSUserDefaults *defaults = [self positionDefaults];
-    [defaults setDouble:self.buttonXRatio forKey:SFFloatingXRatioKey];
-    [defaults setDouble:self.buttonYRatio forKey:SFFloatingYRatioKey];
-    [defaults synchronize];
-}
-
 - (void)applySavedPosition {
-    if (!self.floatingButton) {
-        return;
+    UIView *host = self.floatingButton.superview;
+    if (!host) {
+        host = [SFOverlayManager hostView];
+        if (!host) {
+            SFLog(@"applySavedPosition: no host");
+            return;
+        }
+        [SFOverlayManager registerFloatingButton:self.floatingButton];
     }
     [self loadSavedPositionRatios];
 
-    CGRect safeRect = [self safeButtonRect];
+    CGRect safeRect = [self safeButtonRectForHost:host];
     CGFloat half = self.floatingButton.bounds.size.width / 2.0;
     CGFloat xRatio = self.buttonXRatio;
     CGFloat yRatio = self.buttonYRatio;
@@ -172,8 +312,9 @@ static const CGFloat SFFloatingEdgeMargin = 8.0;
                               CGRectGetMinY(safeRect) + yRatio * CGRectGetHeight(safeRect));
     CGPoint clamped = [self clampCenter:raw half:half inRect:safeRect];
 
-    // Out-of-bounds saved location: reset to the default right-middle position.
     if (fabs(raw.x - clamped.x) > 0.5 || fabs(raw.y - clamped.y) > 0.5) {
+        SFLog(@"stored position out of bounds, resetting to default (raw=%@ clamped=%@)",
+              NSStringFromCGPoint(raw), NSStringFromCGPoint(clamped));
         xRatio = 1.0;
         yRatio = 0.5;
         raw = CGPointMake(CGRectGetMinX(safeRect) + xRatio * CGRectGetWidth(safeRect),
@@ -185,98 +326,47 @@ static const CGFloat SFFloatingEdgeMargin = 8.0;
     self.buttonYRatio = yRatio;
     self.floatingButton.center = clamped;
     [self savePositionRatios];
+    SFLog(@"positioned button center=%@ safeRect=%@", NSStringFromCGPoint(clamped),
+          NSStringFromCGRect(safeRect));
 }
 
-- (void)showFloatingButton {
-    [self refreshWindowFrame];
-    if (!self.floatingButton) {
-        CGFloat size = 56.0;
-        UIView *button = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
-        button.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.92];
-        button.layer.cornerRadius = size / 2.0;
-        button.layer.borderWidth = 0.5;
-        button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
-        button.layer.shadowColor = [UIColor blackColor].CGColor;
-        button.layer.shadowOpacity = 0.35;
-        button.layer.shadowRadius = 6.0;
-        button.layer.shadowOffset = CGSizeMake(0, 2);
-
-        UILabel *label = [[UILabel alloc] initWithFrame:button.bounds];
-        label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        label.text = @"音效";
-        label.textColor = [UIColor whiteColor];
-        label.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
-        label.textAlignment = NSTextAlignmentCenter;
-        label.userInteractionEnabled = NO;
-        [button addSubview:label];
-        self.floatingButton = button;
-
-        UITapGestureRecognizer *tap =
-            [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openEffectsMenu)];
-        tap.numberOfTapsRequired = 1;
-        [button addGestureRecognizer:tap];
-
-        UITapGestureRecognizer *tripleTap =
-            [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(fallbackOpen)];
-        tripleTap.numberOfTapsRequired = 3;
-        [button addGestureRecognizer:tripleTap];
-        [tap requireGestureRecognizerToFail:tripleTap];
-
-        UILongPressGestureRecognizer *longPress =
-            [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressed:)];
-        longPress.minimumPressDuration = 0.6;
-        longPress.allowableMovement = 12.0;
-        [button addGestureRecognizer:longPress];
-
-        UIPanGestureRecognizer *pan =
-            [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-        pan.cancelsTouchesInView = NO;
-        [button addGestureRecognizer:pan];
-
-        [self addSubview:button];
-    }
-    self.lastLayoutSize = self.bounds.size;
-    [self applySavedPosition];
-    self.floatingButton.hidden = NO;
-    self.hidden = NO;
-}
-
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    if (self.floatingButton &&
-        !CGSizeEqualToSize(self.lastLayoutSize, self.bounds.size)) {
-        self.lastLayoutSize = self.bounds.size;
-        [self applySavedPosition];
-    }
-}
-
-- (void)hideFloatingButton {
-    self.floatingButton.hidden = YES;
-    self.hidden = YES;
-}
-
-- (void)openEffectsMenu {
+- (void)openEffectsMenuWithReason:(NSString *)reason {
+    SFLog(@"open menu reason=%@", reason);
     [SFEffectsMenu toggleWithBufferEditHandler:^(SFBufferEdit edit) {
         [[SFAuditionEngine sharedEngine] applyBufferEdit:edit];
     }];
+    // Keep the button above any newly added overlay content.
+    [SFOverlayManager registerFloatingButton:self.floatingButton];
 }
 
-- (void)fallbackOpen {
-    [self openEffectsMenu];
+- (void)primaryTapped {
+    SFLog(@"gesture: single tap");
+    [self openEffectsMenuWithReason:@"single tap"];
+}
+
+- (void)fallbackTapped {
+    SFLog(@"gesture: triple tap");
+    [self openEffectsMenuWithReason:@"triple tap"];
 }
 
 - (void)longPressed:(UILongPressGestureRecognizer *)recognizer {
     if (recognizer.state == UIGestureRecognizerStateBegan) {
-        [self openEffectsMenu];
+        SFLog(@"gesture: long press");
+        [self openEffectsMenuWithReason:@"long press"];
     }
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
-    CGPoint translation = [pan translationInView:self];
+    UIView *host = self.floatingButton.superview;
+    if (!host) {
+        return;
+    }
     if (pan.state == UIGestureRecognizerStateBegan) {
         self.lastPanCenter = self.floatingButton.center;
+        SFLog(@"gesture: pan begin center=%@", NSStringFromCGPoint(self.lastPanCenter));
     }
-    CGRect safeRect = [self safeButtonRect];
+    CGPoint translation = [pan translationInView:host];
+    CGRect safeRect = [self safeButtonRectForHost:host];
     CGFloat half = self.floatingButton.bounds.size.width / 2.0;
     CGPoint center = CGPointMake(self.lastPanCenter.x + translation.x,
                                  self.lastPanCenter.y + translation.y);
@@ -296,15 +386,9 @@ static const CGFloat SFFloatingEdgeMargin = 8.0;
             self.buttonYRatio = 0.5;
         }
         [self savePositionRatios];
+        SFLog(@"gesture: pan end center=%@ ratio=(%.3f,%.3f)",
+              NSStringFromCGPoint(center), self.buttonXRatio, self.buttonYRatio);
     }
-}
-
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *hit = [super hitTest:point withEvent:event];
-    if (hit == self || hit == self.rootViewController.view) {
-        return nil;
-    }
-    return hit;
 }
 
 @end

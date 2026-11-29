@@ -12,6 +12,7 @@
 #import "SFEffectChain.h"
 #import "SFOverlayManager.h"
 #import "SFAuditionEngine.h"
+#import "SFLog.h"
 
 @implementation SFEffectPresenter
 
@@ -24,25 +25,27 @@
         return;
     }
 
+    SFLog(@"present panel type=%ld", (long)type);
     [[SFAuditionEngine sharedEngine] play];
 
     SFEffectPanel *panel = [self panelForType:type];
     if (!panel) {
         return;
     }
-    UIWindow *window = [SFOverlayManager presentationWindow];
-    if (!window) {
+    UIView *host = [SFOverlayManager hostView];
+    if (!host) {
+        SFLog(@"present panel: no host view");
         return;
     }
 
-    UIView *overlay = [[UIView alloc] initWithFrame:window.bounds];
+    UIView *overlay = [[UIView alloc] initWithFrame:host.bounds];
     overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-    CGFloat width = MIN(CGRectGetWidth(window.bounds) - 28.0, 430.0);
+    CGFloat width = MIN(CGRectGetWidth(host.bounds) - 28.0, 430.0);
     CGFloat height = panel.panelHeight;
-    panel.frame = CGRectMake((CGRectGetWidth(window.bounds) - width) / 2.0,
-                             (CGRectGetHeight(window.bounds) - height) / 2.0,
+    panel.frame = CGRectMake((CGRectGetWidth(host.bounds) - width) / 2.0,
+                             (CGRectGetHeight(host.bounds) - height) / 2.0,
                              width, height);
     panel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
                              UIViewAutoresizingFlexibleRightMargin |
@@ -61,6 +64,8 @@
     };
 
     [SFOverlayManager showContentView:overlay];
+    SFLog(@"panel overlay host=%@ frame=%@", NSStringFromClass(host.class),
+          NSStringFromCGRect(overlay.frame));
 
     panel.transform = CGAffineTransformMakeScale(0.96, 0.96);
     [UIView animateWithDuration:0.16 animations:^{

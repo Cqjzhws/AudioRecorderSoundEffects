@@ -8,9 +8,11 @@
 //
 
 #import <UIKit/UIKit.h>
+#import <unistd.h>
 #import <AVFoundation/AVFoundation.h>
 #import "SFEngineInjector.h"
 #import "SFFloatingWindow.h"
+#import "SFLog.h"
 
 static void SFShowFloatingButton(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -45,6 +47,7 @@ static void SFShowFloatingButton(void) {
 %end
 
 %ctor {
+    SFLog(@"tweak ctor build v3.1-1130 pid=%d", getpid());
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil
