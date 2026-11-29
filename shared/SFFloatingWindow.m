@@ -56,12 +56,13 @@
         [self.floatingButton setTitle:@"音效" forState:UIControlStateNormal];
         [self.floatingButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         self.floatingButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
-        [self.floatingButton addTarget:self
-                                action:@selector(openEffectsMenu)
-                      forControlEvents:UIControlEventTouchUpInside];
+        UITapGestureRecognizer *tap =
+            [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openEffectsMenu)];
+        [self.floatingButton addGestureRecognizer:tap];
 
         UIPanGestureRecognizer *pan =
             [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+        pan.cancelsTouchesInView = NO;
         [self.floatingButton addGestureRecognizer:pan];
 
         [self addSubview:self.floatingButton];
@@ -76,8 +77,7 @@
 }
 
 - (void)openEffectsMenu {
-    [SFEffectsMenu presentFromViewController:SFCurrentTopViewController()
-                           bufferEditHandler:nil];
+    [SFEffectsMenu presentFromViewController:nil bufferEditHandler:nil];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {

@@ -75,15 +75,19 @@ enum { SFNewTimePitchPitch = 1 };
     // EQ: AUNBandEQ with the 10 bands and the initialization values used by
     // setupUnitWithType:subtype: in the original app.
     self.eqUnit = [[AVAudioUnitEQ alloc] initWithNumberOfBands:10];
+    // Use AudioUnitSetParameter (as the original does) instead of the
+    // AVAudioUnitEQ property setters: 32k/64k Hz are above Nyquist at 44.1 kHz
+    // and some iOS versions throw from the properties for out-of-range values.
+    AudioUnit eq = self.eqUnit.audioUnit;
     for (NSUInteger i = 0; i < 10; i++) {
-        AVAudioUnitEQFilterParameters *band = self.eqUnit.bands[i];
-        band.filterType = AVAudioUnitEQFilterTypeParametric;
-        band.frequency = kSFEQBandFrequencies[i];
-        band.bandwidth = 2.0f;   // original writes 2.0 to kAUNBandEQParam_Bandwidth
-        band.gain = 0.0f;
-        band.bypass = NO;
+        [self setParameter:SFNBandEQBypassBand + (AudioUnitParameterID)i on:eq value:0.0f];
+        [self setParameter:SFNBandEQFilterType + (AudioUnitParameterID)i on:eq value:0.0f];
+        [self setParameter:SFNBandEQFrequency + (AudioUnitParameterID)i on:eq
+                     value:kSFEQBandFrequencies[i]];
+        [self setParameter:SFNBandEQGain + (AudioUnitParameterID)i on:eq value:0.0f];
+        [self setParameter:SFNBandEQBandwidth + (AudioUnitParameterID)i on:eq value:2.0f];
     }
-    self.eqUnit.globalGain = 0.0f;
+    [self setParameter:SFNBandEQGlobalGain on:eq value:0.0f];
 
     // Pitch: NewTimePitch.
     self.pitchUnit = [[AVAudioUnitTimePitch alloc] init];
@@ -205,15 +209,18 @@ enum { SFNewTimePitchPitch = 1 };
     SFEffectSettings *s = [SFEffectSettings sharedSettings];
 
     // EQ
+    AudioUnit eq = self.eqUnit.audioUnit;
     for (NSUInteger i = 0; i < 10; i++) {
-        AVAudioUnitEQFilterParameters *band = self.eqUnit.bands[i];
-        band.bypass = NO;
-        band.filterType = AVAudioUnitEQFilterTypeParametric;
-        band.frequency = kSFEQBandFrequencies[i];
-        band.bandwidth = 2.0f;
-        band.gain = s.eqEnabled ? [s eqGainAtIndex:i] : 0.0f;
+        [self setParameter:SFNBandEQBypassBand + (AudioUnitParameterID)i on:eq value:0.0f];
+        [self setParameter:SFNBandEQFilterType + (AudioUnitParameterID)i on:eq value:0.0f];
+        [self setParameter:SFNBandEQFrequency + (AudioUnitParameterID)i on:eq
+                     value:kSFEQBandFrequencies[i]];
+        [self setParameter:SFNBandEQGain + (AudioUnitParameterID)i on:eq
+                     value:s.eqEnabled ? [s eqGainAtIndex:i] : 0.0f];
+        [self setParameter:SFNBandEQBandwidth + (AudioUnitParameterID)i on:eq value:2.0f];
     }
-    self.eqUnit.globalGain = s.eqEnabled ? s.eqGlobalGain : 0.0f;
+    [self setParameter:SFNBandEQGlobalGain on:eq
+                 value:s.eqEnabled ? s.eqGlobalGain : 0.0f];
 
     // Pitch
     self.pitchUnit.pitch = s.pitchEnabled ? s.pitchCents : 0.0f;

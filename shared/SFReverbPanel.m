@@ -8,6 +8,7 @@
 #import "SFEffectSettings.h"
 #import "SFEffectChain.h"
 #import "SFTheme.h"
+#import "SFUIKitUtil.h"
 
 @interface SFReverbPanel ()
 @property (nonatomic, strong) UILabel *presetLabel;
@@ -132,7 +133,7 @@
 }
 
 - (UIViewController *)topViewController {
-    UIViewController *top = self.window.rootViewController;
+    UIViewController *top = self.window.rootViewController ?: SFCurrentTopViewController();
     while (top.presentedViewController) {
         top = top.presentedViewController;
     }

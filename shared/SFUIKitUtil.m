@@ -5,32 +5,55 @@
 
 #import "SFUIKitUtil.h"
 
-UIWindow *SFCurrentKeyWindow(void) {
-    UIWindow *keyWindow = nil;
+static void SFCollectWindows(NSMutableArray<UIWindow *> *windows) {
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
             if (![scene isKindOfClass:[UIWindowScene class]]) {
                 continue;
             }
             UIWindowScene *windowScene = (UIWindowScene *)scene;
-            for (UIWindow *window in windowScene.windows) {
-                if (window.isKeyWindow) {
-                    keyWindow = window;
-                    break;
-                }
-            }
-            if (keyWindow) {
-                break;
-            }
+            [windows addObjectsFromArray:windowScene.windows];
         }
     }
-    if (!keyWindow) {
-        keyWindow = UIApplication.sharedApplication.keyWindow;
+}
+
+UIWindow *SFCurrentKeyWindow(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    SFCollectWindows(windows);
+    if (windows.count == 0) {
+        [windows addObjectsFromArray:UIApplication.sharedApplication.windows];
     }
-    if (!keyWindow) {
-        keyWindow = UIApplication.sharedApplication.windows.firstObject;
+
+    UIWindow *bestNormal = nil;
+    UIWindow *visible = nil;
+    for (UIWindow *window in windows) {
+        if (window.hidden || window.alpha <= 0.01) {
+            continue;
+        }
+        // Skip overlay windows such as the floating "音效" button window.
+        if (window.windowLevel > UIWindowLevelNormal + 1.0) {
+            continue;
+        }
+        if (window.isKeyWindow) {
+            return window;
+        }
+        if (!visible) {
+            visible = window;
+        }
+        if (!bestNormal && window.windowLevel <= UIWindowLevelNormal) {
+            bestNormal = window;
+        }
     }
-    return keyWindow;
+    if (bestNormal) {
+        return bestNormal;
+    }
+    if (visible) {
+        return visible;
+    }
+    if (UIApplication.sharedApplication.keyWindow) {
+        return UIApplication.sharedApplication.keyWindow;
+    }
+    return windows.firstObject;
 }
 
 UIViewController *SFCurrentTopViewController(void) {

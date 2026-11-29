@@ -18,7 +18,7 @@
    fromViewController:(UIViewController *)viewController {
     UIViewController *presenter = viewController ?: SFCurrentTopViewController();
     UIWindow *window = presenter.view.window ?: SFCurrentKeyWindow();
-    if (!presenter || !window) {
+    if (!window) {
         return;
     }
 

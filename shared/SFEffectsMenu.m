@@ -7,77 +7,208 @@
 #import "SFEffectPresenter.h"
 #import "SFEffectSettings.h"
 #import "SFUIKitUtil.h"
+#import "SFTheme.h"
+
+@interface SFEffectsMenuView : UIView <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, copy) NSArray<NSString *> *titles;
+@property (nonatomic, copy) void (^onSelect)(NSUInteger index);
+@property (nonatomic, strong) NSMutableArray<UIButton *> *itemButtons;
+@property (nonatomic, strong) UIButton *cancelButton;
+- (instancetype)initWithTitles:(NSArray<NSString *> *)titles;
+- (void)showInWindow:(UIWindow *)window;
+- (void)dismiss;
+@end
+
+static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
+
+@implementation SFEffectsMenuView
+
+- (instancetype)initWithTitles:(NSArray<NSString *> *)titles {
+    self = [super initWithFrame:CGRectZero];
+    if (self) {
+        _titles = [titles copy];
+        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+        UITapGestureRecognizer *tap =
+            [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(backgroundTapped:)];
+        tap.delegate = self;
+        [self addGestureRecognizer:tap];
+
+        _card = [[UIView alloc] initWithFrame:CGRectZero];
+        _card.backgroundColor = [UIColor colorWithWhite:0.14 alpha:0.98];
+        _card.layer.cornerRadius = 14.0;
+        _card.layer.masksToBounds = YES;
+        _card.layer.borderWidth = 0.5;
+        _card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+        [self addSubview:_card];
+
+        UILabel *header = [[UILabel alloc] initWithFrame:CGRectZero];
+        header.text = @"音效";
+        header.textColor = [UIColor colorWithWhite:0.62 alpha:1.0];
+        header.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+        header.textAlignment = NSTextAlignmentCenter;
+        header.tag = 100;
+        [_card addSubview:header];
+
+        _itemButtons = [NSMutableArray array];
+        for (NSUInteger i = 0; i < _titles.count; i++) {
+            UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+            button.tag = (NSInteger)i;
+            [button setTitle:_titles[i] forState:UIControlStateNormal];
+            [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            button.titleLabel.font = [UIFont systemFontOfSize:16.0];
+            [button addTarget:self
+                       action:@selector(itemTapped:)
+             forControlEvents:UIControlEventTouchUpInside];
+            [_card addSubview:button];
+            [_itemButtons addObject:button];
+        }
+
+        _cancelButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        [_cancelButton setTitle:@"取消" forState:UIControlStateNormal];
+        [_cancelButton setTitleColor:[SFTheme accentColor] forState:UIControlStateNormal];
+        _cancelButton.titleLabel.font = [UIFont systemFontOfSize:16.0];
+        [_cancelButton addTarget:self
+                          action:@selector(cancelTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+        [_card addSubview:_cancelButton];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+
+    CGFloat headerHeight = 46.0;
+    CGFloat itemHeight = 46.0;
+    CGFloat cancelHeight = 48.0;
+    CGFloat cardWidth = MIN(320.0, self.bounds.size.width - 44.0);
+    CGFloat cardHeight = headerHeight + itemHeight * self.titles.count + cancelHeight;
+    self.card.frame = CGRectMake((self.bounds.size.width - cardWidth) / 2.0,
+                                 (self.bounds.size.height - cardHeight) / 2.0,
+                                 cardWidth, cardHeight);
+
+    UIView *header = [self.card viewWithTag:100];
+    header.frame = CGRectMake(0, 0, cardWidth, headerHeight);
+
+    for (NSUInteger i = 0; i < self.itemButtons.count; i++) {
+        UIButton *button = self.itemButtons[i];
+        button.frame = CGRectMake(0, headerHeight + itemHeight * i, cardWidth, itemHeight);
+    }
+    self.cancelButton.frame = CGRectMake(0, headerHeight + itemHeight * self.titles.count,
+                                         cardWidth, cancelHeight);
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    return ![touch.view isDescendantOfView:self.card];
+}
+
+- (void)backgroundTapped:(__unused UITapGestureRecognizer *)recognizer {
+    [self dismiss];
+}
+
+- (void)itemTapped:(UIButton *)sender {
+    NSUInteger index = (NSUInteger)sender.tag;
+    if (self.onSelect) {
+        self.onSelect(index);
+    }
+    [self dismiss];
+}
+
+- (void)cancelTapped {
+    [self dismiss];
+}
+
+- (void)showInWindow:(UIWindow *)window {
+    if (!window) {
+        return;
+    }
+    SFVisibleEffectsMenu = self;
+    self.frame = window.bounds;
+    [window addSubview:self];
+    self.alpha = 0.0;
+    self.card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+    [UIView animateWithDuration:0.16 animations:^{
+        self.alpha = 1.0;
+        self.card.transform = CGAffineTransformIdentity;
+    }];
+}
+
+- (void)dismiss {
+    if (SFVisibleEffectsMenu == self) {
+        SFVisibleEffectsMenu = nil;
+    }
+    [UIView animateWithDuration:0.16 animations:^{
+        self.alpha = 0.0;
+        self.card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+    } completion:^(__unused BOOL finished) {
+        [self removeFromSuperview];
+    }];
+}
+
+@end
 
 @implementation SFEffectsMenu
 
-+ (void)presentFromViewController:(UIViewController *)viewController
++ (void)presentFromViewController:(__unused UIViewController *)viewController
                bufferEditHandler:(SFBufferEditHandler)bufferEditHandler {
-    UIViewController *presenter = viewController ?: SFCurrentTopViewController();
-    if (!presenter) {
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
+
+    if (bufferEditHandler) {
+        [titles addObject:@"淡入"];
+        [actions addObject:^{ bufferEditHandler(SFBufferEditFadeIn); }];
+        [titles addObject:@"淡出"];
+        [actions addObject:^{ bufferEditHandler(SFBufferEditFadeOut); }];
+    }
+
+    [titles addObject:@"参数均衡器"];
+    [actions addObject:^{
+        [SFEffectPresenter presentEffect:SFEffectTypeEQ fromViewController:nil];
+    }];
+
+    if (bufferEditHandler) {
+        [titles addObject:@"静音"];
+        [actions addObject:^{ bufferEditHandler(SFBufferEditMute); }];
+    }
+
+    [titles addObject:@"混响"];
+    [actions addObject:^{
+        [SFEffectPresenter presentEffect:SFEffectTypeReverb fromViewController:nil];
+    }];
+    [titles addObject:@"延迟"];
+    [actions addObject:^{
+        [SFEffectPresenter presentEffect:SFEffectTypeDelay fromViewController:nil];
+    }];
+    [titles addObject:@"变调"];
+    [actions addObject:^{
+        [SFEffectPresenter presentEffect:SFEffectTypePitch fromViewController:nil];
+    }];
+
+    if (bufferEditHandler) {
+        [titles addObject:@"插入静音"];
+        [actions addObject:^{ bufferEditHandler(SFBufferEditInsertSilence); }];
+    }
+
+    UIWindow *window = SFCurrentKeyWindow();
+    if (!window) {
         return;
     }
 
-    UIAlertController *sheet =
-        [UIAlertController alertControllerWithTitle:@"音效"
-                                            message:nil
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    if (SFVisibleEffectsMenu) {
+        [SFVisibleEffectsMenu dismiss];
+    }
 
-    __weak UIViewController *weakPresenter = presenter;
-    void (^addEffect)(NSString *, SFEffectType) = ^(NSString *title, SFEffectType type) {
-        [sheet addAction:[UIAlertAction actionWithTitle:title
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            [SFEffectPresenter presentEffect:type fromViewController:weakPresenter];
-        }]];
+    SFEffectsMenuView *menu = [[SFEffectsMenuView alloc] initWithTitles:titles];
+    menu.onSelect = ^(NSUInteger index) {
+        if (index < actions.count) {
+            actions[index]();
+        }
     };
-
-    if (bufferEditHandler) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"淡入"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            bufferEditHandler(SFBufferEditFadeIn);
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"淡出"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            bufferEditHandler(SFBufferEditFadeOut);
-        }]];
-    }
-
-    addEffect(@"参数均衡器", SFEffectTypeEQ);
-
-    if (bufferEditHandler) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"静音"
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(__unused UIAlertAction *action) {
-            bufferEditHandler(SFBufferEditMute);
-        }]];
-    }
-
-    addEffect(@"混响", SFEffectTypeReverb);
-    addEffect(@"延迟", SFEffectTypeDelay);
-    addEffect(@"变调", SFEffectTypePitch);
-
-    if (bufferEditHandler) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"插入静音"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            bufferEditHandler(SFBufferEditInsertSilence);
-        }]];
-    }
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-
-    if (sheet.popoverPresentationController) {
-        sheet.popoverPresentationController.sourceView = presenter.view;
-        sheet.popoverPresentationController.sourceRect =
-            CGRectMake(CGRectGetMidX(presenter.view.bounds),
-                       CGRectGetMidY(presenter.view.bounds), 1, 1);
-        sheet.popoverPresentationController.permittedArrowDirections = 0;
-    }
-    [presenter presentViewController:sheet animated:YES completion:nil];
+    [menu showInWindow:window];
 }
 
 @end
