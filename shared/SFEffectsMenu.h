@@ -18,11 +18,17 @@ typedef void (^SFBufferEditHandler)(SFBufferEdit edit);
 
 @interface SFEffectsMenu : NSObject
 
-// Mirrors the original "Effects" action sheet (Fade In / Fade Out / Parametric EQ /
-// Mute / Pitch / Reverb / Delay / Insert Silence). Buffer edits are only offered
+// Mirrors the original "Effects" action sheet. Buffer edits are only offered
 // when a handler is supplied (standalone app); the injected dylib passes nil.
+// The menu is added directly to a foreground window; no presentation controller
+// is involved.
 + (void)presentFromViewController:(nullable UIViewController *)viewController
                bufferEditHandler:(nullable SFBufferEditHandler)bufferEditHandler;
+
+// Floating-button behaviour: open the menu, or close it if it is already open.
++ (void)toggleWithBufferEditHandler:(nullable SFBufferEditHandler)bufferEditHandler;
+
++ (BOOL)isMenuOpen;
 
 @end
 

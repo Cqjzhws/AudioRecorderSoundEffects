@@ -19,6 +19,7 @@ SoundEffectsInject_FILES = Inject.m \
     ../shared/SFDelayPanel.m \
     ../shared/SFEffectPresenter.m \
     ../shared/SFEffectsMenu.m \
+    ../shared/SFOverlayManager.m \
     ../shared/SFEngineInjector.m \
     ../shared/SFFloatingWindow.m \
     ../shared/SFUIKitUtil.m

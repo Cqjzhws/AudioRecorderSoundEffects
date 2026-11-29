@@ -10,15 +10,16 @@
 #import "SFReverbPanel.h"
 #import "SFDelayPanel.h"
 #import "SFEffectChain.h"
-#import "SFUIKitUtil.h"
+#import "SFOverlayManager.h"
 
 @implementation SFEffectPresenter
 
 + (void)presentEffect:(SFEffectType)type
-   fromViewController:(UIViewController *)viewController {
-    UIViewController *presenter = viewController ?: SFCurrentTopViewController();
-    UIWindow *window = presenter.view.window ?: SFCurrentKeyWindow();
-    if (!window) {
+   fromViewController:(__unused UIViewController *)viewController {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentEffect:type fromViewController:nil];
+        });
         return;
     }
 
@@ -26,11 +27,14 @@
     if (!panel) {
         return;
     }
+    UIWindow *window = [SFOverlayManager presentationWindow];
+    if (!window) {
+        return;
+    }
 
-    UIView *dimmingView = [[UIView alloc] initWithFrame:window.bounds];
-    dimmingView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    dimmingView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
-    [window addSubview:dimmingView];
+    UIView *overlay = [[UIView alloc] initWithFrame:window.bounds];
+    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     CGFloat width = MIN(CGRectGetWidth(window.bounds) - 28.0, 430.0);
     CGFloat height = panel.panelHeight;
@@ -41,60 +45,24 @@
                              UIViewAutoresizingFlexibleRightMargin |
                              UIViewAutoresizingFlexibleTopMargin |
                              UIViewAutoresizingFlexibleBottomMargin;
-    [window addSubview:panel];
-
-    __weak UIView *weakDimming = dimmingView;
-    __weak UIView *weakPanel = panel;
-    void (^dismiss)(void) = ^{
-        [UIView animateWithDuration:0.18 animations:^{
-            weakDimming.alpha = 0.0;
-            weakPanel.alpha = 0.0;
-        } completion:^(__unused BOOL finished) {
-            [weakDimming removeFromSuperview];
-            [weakPanel removeFromSuperview];
-        }];
-    };
+    [overlay addSubview:panel];
 
     panel.onCancel = ^{
-        dismiss();
+        [SFOverlayManager close];
     };
     panel.onApply = ^{
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         [settings setEnabled:YES forType:type];
         [[SFEffectChain sharedChain] applySettings];
-        dismiss();
+        [SFOverlayManager close];
     };
 
-    UITapGestureRecognizer *tap =
-        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dimmingTapped:)];
-    [dimmingView addGestureRecognizer:tap];
+    [SFOverlayManager showContentView:overlay];
 
-    dimmingView.alpha = 0.0;
-    panel.alpha = 0.0;
     panel.transform = CGAffineTransformMakeScale(0.96, 0.96);
-    [UIView animateWithDuration:0.18 animations:^{
-        dimmingView.alpha = 1.0;
-        panel.alpha = 1.0;
+    [UIView animateWithDuration:0.16 animations:^{
         panel.transform = CGAffineTransformIdentity;
     }];
-}
-
-+ (void)dimmingTapped:(UITapGestureRecognizer *)gesture {
-    UIView *dimmingView = gesture.view;
-    for (UIView *sibling in dimmingView.superview.subviews) {
-        if ([sibling isKindOfClass:[SFEffectPanel class]] && sibling.alpha > 0.0) {
-            SFEffectPanel *panel = (SFEffectPanel *)sibling;
-            [panel restoreInitialSettings];
-            [UIView animateWithDuration:0.18 animations:^{
-                dimmingView.alpha = 0.0;
-                panel.alpha = 0.0;
-            } completion:^(__unused BOOL finished) {
-                [dimmingView removeFromSuperview];
-                [panel removeFromSuperview];
-            }];
-            return;
-        }
-    }
 }
 
 + (SFEffectPanel *)panelForType:(SFEffectType)type {

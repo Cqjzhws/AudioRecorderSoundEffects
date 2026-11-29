@@ -20,6 +20,7 @@ SoundEffects_FILES = ../shared/SFAvailabilityShim.m \
     ../shared/SFDelayPanel.m \
     ../shared/SFEffectPresenter.m \
     ../shared/SFEffectsMenu.m \
+    ../shared/SFOverlayManager.m \
     ../shared/SFEngineInjector.m \
     ../shared/SFFloatingWindow.m \
     ../shared/SFUIKitUtil.m

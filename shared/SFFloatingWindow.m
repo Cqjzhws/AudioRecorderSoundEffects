@@ -8,7 +8,7 @@
 #import "SFUIKitUtil.h"
 
 @interface SFFloatingWindow ()
-@property (nonatomic, strong) UIButton *floatingButton;
+@property (nonatomic, strong) UIView *floatingButton;
 @property (nonatomic, assign) CGPoint lastPanCenter;
 @end
 
@@ -29,10 +29,12 @@
         if (!shared) {
             shared = [[SFFloatingWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
         }
-        shared.windowLevel = UIWindowLevelAlert + 1;
+        shared.windowLevel = UIWindowLevelAlert + 100.0;
         shared.backgroundColor = [UIColor clearColor];
+        shared.opaque = NO;
         shared.rootViewController = [[UIViewController alloc] init];
         shared.rootViewController.view.backgroundColor = [UIColor clearColor];
+        shared.rootViewController.view.opaque = NO;
     });
     return shared;
 }
@@ -41,31 +43,38 @@
     if (!self.floatingButton) {
         CGFloat size = 56.0;
         CGRect screen = UIScreen.mainScreen.bounds;
-        self.floatingButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.floatingButton.frame = CGRectMake(CGRectGetWidth(screen) - size - 12.0,
-                                               CGRectGetMidY(screen) - size / 2.0,
-                                               size, size);
-        self.floatingButton.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.92];
-        self.floatingButton.layer.cornerRadius = size / 2.0;
-        self.floatingButton.layer.borderWidth = 0.5;
-        self.floatingButton.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
-        self.floatingButton.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.floatingButton.layer.shadowOpacity = 0.35;
-        self.floatingButton.layer.shadowRadius = 6.0;
-        self.floatingButton.layer.shadowOffset = CGSizeMake(0, 2);
-        [self.floatingButton setTitle:@"音效" forState:UIControlStateNormal];
-        [self.floatingButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        self.floatingButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        UIView *button = [[UIView alloc] initWithFrame:CGRectMake(CGRectGetWidth(screen) - size - 12.0,
+                                                                   CGRectGetMidY(screen) - size / 2.0,
+                                                                   size, size)];
+        button.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.92];
+        button.layer.cornerRadius = size / 2.0;
+        button.layer.borderWidth = 0.5;
+        button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+        button.layer.shadowColor = [UIColor blackColor].CGColor;
+        button.layer.shadowOpacity = 0.35;
+        button.layer.shadowRadius = 6.0;
+        button.layer.shadowOffset = CGSizeMake(0, 2);
+
+        UILabel *label = [[UILabel alloc] initWithFrame:button.bounds];
+        label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        label.text = @"音效";
+        label.textColor = [UIColor whiteColor];
+        label.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.userInteractionEnabled = NO;
+        [button addSubview:label];
+        self.floatingButton = button;
+
         UITapGestureRecognizer *tap =
             [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openEffectsMenu)];
-        [self.floatingButton addGestureRecognizer:tap];
+        [button addGestureRecognizer:tap];
 
         UIPanGestureRecognizer *pan =
             [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         pan.cancelsTouchesInView = NO;
-        [self.floatingButton addGestureRecognizer:pan];
+        [button addGestureRecognizer:pan];
 
-        [self addSubview:self.floatingButton];
+        [self addSubview:button];
     }
     self.floatingButton.hidden = NO;
     self.hidden = NO;
@@ -77,7 +86,7 @@
 }
 
 - (void)openEffectsMenu {
-    [SFEffectsMenu presentFromViewController:nil bufferEditHandler:nil];
+    [SFEffectsMenu toggleWithBufferEditHandler:nil];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {

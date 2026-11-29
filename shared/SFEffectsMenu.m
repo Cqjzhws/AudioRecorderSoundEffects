@@ -6,7 +6,7 @@
 #import "SFEffectsMenu.h"
 #import "SFEffectPresenter.h"
 #import "SFEffectSettings.h"
-#import "SFUIKitUtil.h"
+#import "SFOverlayManager.h"
 #import "SFTheme.h"
 
 @interface SFEffectsMenuView : UIView <UIGestureRecognizerDelegate>
@@ -16,8 +16,6 @@
 @property (nonatomic, strong) NSMutableArray<UIButton *> *itemButtons;
 @property (nonatomic, strong) UIButton *cancelButton;
 - (instancetype)initWithTitles:(NSArray<NSString *> *)titles;
-- (void)showInWindow:(UIWindow *)window;
-- (void)dismiss;
 @end
 
 static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
@@ -107,46 +105,20 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 }
 
 - (void)backgroundTapped:(__unused UITapGestureRecognizer *)recognizer {
-    [self dismiss];
+    [SFOverlayManager close];
 }
 
 - (void)itemTapped:(UIButton *)sender {
     NSUInteger index = (NSUInteger)sender.tag;
     if (self.onSelect) {
         self.onSelect(index);
+    } else {
+        [SFOverlayManager close];
     }
-    [self dismiss];
 }
 
 - (void)cancelTapped {
-    [self dismiss];
-}
-
-- (void)showInWindow:(UIWindow *)window {
-    if (!window) {
-        return;
-    }
-    SFVisibleEffectsMenu = self;
-    self.frame = window.bounds;
-    [window addSubview:self];
-    self.alpha = 0.0;
-    self.card.transform = CGAffineTransformMakeScale(0.96, 0.96);
-    [UIView animateWithDuration:0.16 animations:^{
-        self.alpha = 1.0;
-        self.card.transform = CGAffineTransformIdentity;
-    }];
-}
-
-- (void)dismiss {
-    if (SFVisibleEffectsMenu == self) {
-        SFVisibleEffectsMenu = nil;
-    }
-    [UIView animateWithDuration:0.16 animations:^{
-        self.alpha = 0.0;
-        self.card.transform = CGAffineTransformMakeScale(0.96, 0.96);
-    } completion:^(__unused BOOL finished) {
-        [self removeFromSuperview];
-    }];
+    [SFOverlayManager close];
 }
 
 @end
@@ -155,14 +127,27 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 
 + (void)presentFromViewController:(__unused UIViewController *)viewController
                bufferEditHandler:(SFBufferEditHandler)bufferEditHandler {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentFromViewController:nil bufferEditHandler:bufferEditHandler];
+        });
+        return;
+    }
+
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
 
     if (bufferEditHandler) {
         [titles addObject:@"淡入"];
-        [actions addObject:^{ bufferEditHandler(SFBufferEditFadeIn); }];
+        [actions addObject:^{
+            bufferEditHandler(SFBufferEditFadeIn);
+            [SFOverlayManager close];
+        }];
         [titles addObject:@"淡出"];
-        [actions addObject:^{ bufferEditHandler(SFBufferEditFadeOut); }];
+        [actions addObject:^{
+            bufferEditHandler(SFBufferEditFadeOut);
+            [SFOverlayManager close];
+        }];
     }
 
     [titles addObject:@"参数均衡器"];
@@ -172,7 +157,10 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 
     if (bufferEditHandler) {
         [titles addObject:@"静音"];
-        [actions addObject:^{ bufferEditHandler(SFBufferEditMute); }];
+        [actions addObject:^{
+            bufferEditHandler(SFBufferEditMute);
+            [SFOverlayManager close];
+        }];
     }
 
     [titles addObject:@"混响"];
@@ -190,25 +178,41 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 
     if (bufferEditHandler) {
         [titles addObject:@"插入静音"];
-        [actions addObject:^{ bufferEditHandler(SFBufferEditInsertSilence); }];
-    }
-
-    UIWindow *window = SFCurrentKeyWindow();
-    if (!window) {
-        return;
-    }
-
-    if (SFVisibleEffectsMenu) {
-        [SFVisibleEffectsMenu dismiss];
+        [actions addObject:^{
+            bufferEditHandler(SFBufferEditInsertSilence);
+            [SFOverlayManager close];
+        }];
     }
 
     SFEffectsMenuView *menu = [[SFEffectsMenuView alloc] initWithTitles:titles];
+    SFVisibleEffectsMenu = menu;
     menu.onSelect = ^(NSUInteger index) {
         if (index < actions.count) {
             actions[index]();
+        } else {
+            [SFOverlayManager close];
         }
     };
-    [menu showInWindow:window];
+    [SFOverlayManager showContentView:menu];
+}
+
++ (void)toggleWithBufferEditHandler:(SFBufferEditHandler)bufferEditHandler {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self toggleWithBufferEditHandler:bufferEditHandler];
+        });
+        return;
+    }
+    if ([SFOverlayManager isOpen]) {
+        SFVisibleEffectsMenu = nil;
+        [SFOverlayManager close];
+        return;
+    }
+    [self presentFromViewController:nil bufferEditHandler:bufferEditHandler];
+}
+
++ (BOOL)isMenuOpen {
+    return SFVisibleEffectsMenu != nil;
 }
 
 @end
