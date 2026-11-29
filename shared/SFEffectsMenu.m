@@ -225,7 +225,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
     return [NSString stringWithFormat:@"应用到播放：%@\n当前预设：%@",
             [SFAudioQueueProcessor realtimeStatusText],
-            settings.eqPresetName ?: @"Flat"];
+            settings.eqPresetName ?: @"平坦"];
 }
 
 + (void)presentFromViewController:(__unused UIViewController *)viewController
@@ -237,7 +237,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
-    SFLog(@"effects menu build v3.8-1130 open");
+    SFLog(@"effects menu build v3.9-1130 open");
     __block SFEffectsMenuView *menu = nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];

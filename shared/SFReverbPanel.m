@@ -7,6 +7,7 @@
 #import "SFVerticalSlider.h"
 #import "SFEffectSettings.h"
 #import "SFEffectChain.h"
+#import "SFEffectPresets.h"
 #import "SFTheme.h"
 #import "SFUIKitUtil.h"
 
@@ -14,6 +15,7 @@
 @property (nonatomic, strong) UILabel *presetLabel;
 @property (nonatomic, strong) UIButton *presetButton;
 @property (nonatomic, strong) NSArray<NSString *> *presetNames;
+@property (nonatomic, strong) NSArray<NSString *> *presetDisplayNames;
 @property (nonatomic, strong) NSArray<SFVerticalSlider *> *sliders;
 @property (nonatomic, assign) NSInteger presetIndex;
 @end
@@ -25,6 +27,11 @@
     if (self) {
         _presetIndex = 0;
         _presetNames = [[SFEffectChain sharedChain] reverbPresetNames];
+        NSMutableArray<NSString *> *displayNames = [NSMutableArray array];
+        for (NSString *name in _presetNames) {
+            [displayNames addObject:[SFEffectPresets chineseNameForReverbPreset:name]];
+        }
+        _presetDisplayNames = displayNames;
 
         _presetLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _presetLabel.text = @"预设：";
@@ -33,7 +40,7 @@
         [self addSubview:_presetLabel];
 
         _presetButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        NSString *title = self.presetNames.count ? self.presetNames[0] : @"Default";
+        NSString *title = self.presetDisplayNames.count ? self.presetDisplayNames[0] : @"默认";
         [_presetButton setTitle:title forState:UIControlStateNormal];
         [_presetButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         _presetButton.titleLabel.font = [UIFont systemFontOfSize:12.0];
@@ -105,7 +112,7 @@
                                      preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     for (NSUInteger i = 0; i < self.presetNames.count; i++) {
-        [sheet addAction:[UIAlertAction actionWithTitle:self.presetNames[i]
+        [sheet addAction:[UIAlertAction actionWithTitle:self.presetDisplayNames[i]
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(__unused UIAlertAction *action) {
             [weakSelf selectPresetAtIndex:i];
@@ -128,7 +135,7 @@
     for (NSUInteger i = 0; i < 6; i++) {
         [self.sliders[i] setValueSilently:[settings reverbValueAtIndex:i]];
     }
-    [self.presetButton setTitle:self.presetNames[index] forState:UIControlStateNormal];
+    [self.presetButton setTitle:self.presetDisplayNames[index] forState:UIControlStateNormal];
     [self markEffectEdited:SFEffectTypeReverb];
 }
 

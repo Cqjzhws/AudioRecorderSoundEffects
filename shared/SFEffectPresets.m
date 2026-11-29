@@ -25,11 +25,40 @@ static const float kTreble[10]     = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.4f, 4.8f, 
 }
 
 + (NSArray<NSString *> *)eqPresetTitles {
-    NSMutableArray *titles = [NSMutableArray array];
-    for (NSString *name in [self eqPresetNames]) {
-        [titles addObject:[name capitalizedString]];
+    // UI-only Chinese names; the internal preset order/identifiers stay English.
+    return @[@"平坦", @"原声", @"电子", @"拉丁", @"钢琴",
+             @"流行", @"摇滚", @"低音", @"高音"];
+}
+
++ (NSString *)chineseNameForReverbPreset:(NSString *)englishName {
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"Small Room": @"小房间",
+            @"Medium Room": @"中房间",
+            @"Large Room": @"大房间",
+            @"Medium Hall": @"中厅",
+            @"Large Hall": @"大厅",
+            @"Plate": @"板式混响",
+            @"Medium Chamber": @"中型密室",
+            @"Large Chamber": @"大型密室",
+            @"Cathedral": @"教堂",
+            @"Large Room 2": @"大房间 2",
+            @"Medium Hall 2": @"中厅 2",
+            @"Medium Hall 3": @"中厅 3"
+        };
+    });
+    NSString *translated = map[englishName];
+    if (translated) {
+        return translated;
     }
-    return titles;
+    for (NSString *key in map) {
+        if ([key caseInsensitiveCompare:englishName] == NSOrderedSame) {
+            return map[key];
+        }
+    }
+    return englishName;
 }
 
 + (const float *)eqGainsForPresetAtIndex:(NSUInteger)index {

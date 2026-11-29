@@ -63,7 +63,7 @@ NSString *const kSFEQBandCaptions[11] = {
         _reverbEnabled = NO;
         _delayEnabled = NO;
         _applyToPlayback = NO;
-        _eqPresetName = @"Flat";
+        _eqPresetName = @"平坦";
     }
     return self;
 }

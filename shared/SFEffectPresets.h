@@ -13,7 +13,8 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SFEffectPresets : NSObject
 
 + (NSArray<NSString *> *)eqPresetNames;      // lower-case, as stored in the binary
-+ (NSArray<NSString *> *)eqPresetTitles;     // capitalized, as displayed in the picker
++ (NSArray<NSString *> *)eqPresetTitles;
++ (NSString *)chineseNameForReverbPreset:(NSString *)englishName;     // capitalized, as displayed in the picker
 + (const float *)eqGainsForPresetAtIndex:(NSUInteger)index; // 10 floats
 + (NSUInteger)indexForPresetName:(NSString *)name;
 

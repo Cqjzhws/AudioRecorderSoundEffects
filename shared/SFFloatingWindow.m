@@ -9,7 +9,7 @@
 #import "SFOverlayManager.h"
 #import "SFLog.h"
 
-static NSString *const SFBuildTag = @"v3.8-1130";
+static NSString *const SFBuildTag = @"v3.9-1130";
 static NSString *const SFFloatingDefaultsSuite = @"com.trae.soundeffects.overlay";
 static NSString *const SFFloatingXRatioKey = @"SFButtonXRatio";
 static NSString *const SFFloatingYRatioKey = @"SFButtonYRatio";
