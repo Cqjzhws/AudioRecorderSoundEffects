@@ -12,6 +12,7 @@
 // Platform code used by clang for iOS.
 #define SF_PLATFORM_IOS 2u
 
+__attribute__((weak))
 int __isPlatformVersionAtLeast(unsigned int platform,
                                unsigned int major,
                                unsigned int minor,
