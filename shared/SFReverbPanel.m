@@ -23,15 +23,22 @@
 @implementation SFReverbPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"混响" panelHeight:264.0];
+    self = [super initWithTitle:@"混响" panelHeight:326.0];
     if (self) {
-        _presetIndex = 0;
+        [self setTitleSymbol:@"waveform" color:[UIColor systemTealColor]];
+        [self addEnableToggleForType:SFEffectTypeReverb];
+        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         _presetNames = [[SFEffectChain sharedChain] reverbPresetNames];
         NSMutableArray<NSString *> *displayNames = [NSMutableArray array];
         for (NSString *name in _presetNames) {
             [displayNames addObject:[SFEffectPresets chineseNameForReverbPreset:name]];
         }
         _presetDisplayNames = displayNames;
+        NSInteger savedPreset = settings.reverbPresetIndex;
+        if (savedPreset < 0 || savedPreset >= (NSInteger)displayNames.count) {
+            savedPreset = 0;
+        }
+        _presetIndex = savedPreset;
 
         _presetLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _presetLabel.text = @"预设：";
@@ -40,23 +47,28 @@
         [self addSubview:_presetLabel];
 
         _presetButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        NSString *title = self.presetDisplayNames.count ? self.presetDisplayNames[0] : @"默认";
+        NSString *title = self.presetDisplayNames.count ? self.presetDisplayNames[_presetIndex] : @"默认";
         [_presetButton setTitle:title forState:UIControlStateNormal];
         [_presetButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         _presetButton.titleLabel.font = [UIFont systemFontOfSize:12.0];
-        _presetButton.backgroundColor = [SFTheme fieldBackground];
+        _presetButton.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1.0];
         _presetButton.layer.cornerRadius = 6.0;
+        _presetButton.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        _presetButton.layer.borderColor = [SFTheme panelBorder].CGColor;
         [_presetButton addTarget:self action:@selector(showPresetPicker)
                 forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_presetButton];
 
         NSMutableArray *sliders = [NSMutableArray array];
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         for (NSUInteger i = 0; i < 6; i++) {
             SFVerticalSlider *slider =
                 [[SFVerticalSlider alloc] initWithCaption:kSFReverbCaptions[i]];
             slider.minimumValue = kSFReverbMins[i];
             slider.maximumValue = kSFReverbMaxs[i];
+            slider.resetValue = kSFReverbDefaults[i];
+            slider.valueFormatter = ^NSString *(float value) {
+                return [NSString stringWithFormat:@"%.3g", value];
+            };
             slider.value = [settings reverbValueAtIndex:i];
             __weak typeof(self) weakSelf = self;
             slider.onValueChanged = ^(float value) {
@@ -69,14 +81,6 @@
             [sliders addObject:slider];
         }
         _sliders = sliders;
-
-        // Fresh Reverb2 unit defaults, as in the original addReverb flow.
-        SFEffectSettings *fresh = [SFEffectSettings sharedSettings];
-        for (NSUInteger i = 0; i < 6; i++) {
-            [fresh setReverbValue:kSFReverbDefaults[i] atIndex:i];
-            [sliders[i] setValueSilently:kSFReverbDefaults[i]];
-        }
-        [SFEffectChain applyAllSettings];
     }
     return self;
 }
@@ -92,8 +96,8 @@
     CGFloat slidersHeight = content.size.height - 32.0;
     CGFloat margin = 14.0;
     CGFloat count = (CGFloat)self.sliders.count;
-    CGFloat itemWidth = 34.0;
     CGFloat usable = self.bounds.size.width - margin * 2.0;
+    CGFloat itemWidth = MIN(38.0, MAX(28.0, usable / MAX(1.0, count) - 2.0));
     CGFloat gap = (usable - itemWidth * count) / MAX(1.0, count - 1.0);
     for (NSUInteger i = 0; i < self.sliders.count; i++) {
         SFVerticalSlider *slider = self.sliders[i];
@@ -132,6 +136,8 @@
     self.presetIndex = (NSInteger)index;
     [[SFEffectChain sharedChain] applyReverbPresetAtIndex:(NSInteger)index];
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+    settings.reverbPresetIndex = (NSInteger)index;
+    settings.reverbPresetName = self.presetDisplayNames[index];
     for (NSUInteger i = 0; i < 6; i++) {
         [self.sliders[i] setValueSilently:[settings reverbValueAtIndex:i]];
     }

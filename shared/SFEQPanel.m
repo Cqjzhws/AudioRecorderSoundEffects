@@ -22,9 +22,16 @@
 @implementation SFEQPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"参数均衡器" panelHeight:264.0];
+    self = [super initWithTitle:@"参数均衡器" panelHeight:326.0];
     if (self) {
-        _presetIndex = 0;
+        [self setTitleSymbol:@"slider.horizontal.3" color:[UIColor systemBlueColor]];
+        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+        NSArray<NSString *> *presetTitles = [SFEffectPresets eqPresetTitles];
+        NSInteger savedPreset = settings.eqPresetIndex;
+        if (savedPreset < 0 || savedPreset >= (NSInteger)presetTitles.count) {
+            savedPreset = 0;
+        }
+        _presetIndex = (NSUInteger)savedPreset;
 
         _presetLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _presetLabel.text = @"预设：";
@@ -33,22 +40,27 @@
         [self addSubview:_presetLabel];
 
         _presetButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        [_presetButton setTitle:@"Flat" forState:UIControlStateNormal];
+        [_presetButton setTitle:presetTitles[_presetIndex] forState:UIControlStateNormal];
         [_presetButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         _presetButton.titleLabel.font = [UIFont systemFontOfSize:12.0];
-        _presetButton.backgroundColor = [SFTheme fieldBackground];
+        _presetButton.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1.0];
         _presetButton.layer.cornerRadius = 6.0;
+        _presetButton.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        _presetButton.layer.borderColor = [SFTheme panelBorder].CGColor;
         [_presetButton addTarget:self action:@selector(showPresetPicker)
                 forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_presetButton];
 
         NSMutableArray *sliders = [NSMutableArray array];
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         for (NSUInteger i = 0; i < 11; i++) {
             SFVerticalSlider *slider =
                 [[SFVerticalSlider alloc] initWithCaption:kSFEQBandCaptions[i]];
             slider.minimumValue = kSFEQGainMin;
             slider.maximumValue = kSFEQGainMax;
+            slider.resetValue = 0.0f;
+            slider.valueFormatter = ^NSString *(float value) {
+                return [NSString stringWithFormat:@"%+.1f dB", value];
+            };
             if (i == 0) {
                 slider.value = settings.eqGlobalGain;
             } else {
@@ -63,17 +75,6 @@
             [sliders addObject:slider];
         }
         _sliders = sliders;
-
-        // The original creates a fresh AUNBandEQ (gain 0 on every band) and a
-        // fresh EQView (every slider at 0) each time the panel is opened.
-        SFEffectSettings *fresh = [SFEffectSettings sharedSettings];
-        for (NSUInteger i = 0; i < 10; i++) {
-            [fresh setEqGain:0.0f atIndex:i];
-            [sliders[i + 1] setValueSilently:0.0f];
-        }
-        fresh.eqGlobalGain = 0.0f;
-        [sliders[0] setValueSilently:0.0f];
-        [SFEffectChain applyAllSettings];
     }
     return self;
 }
@@ -89,8 +90,8 @@
     CGFloat slidersHeight = content.size.height - 32.0;
     CGFloat margin = 14.0;
     CGFloat count = (CGFloat)self.sliders.count;
-    CGFloat itemWidth = 26.0;
     CGFloat usable = self.bounds.size.width - margin * 2.0;
+    CGFloat itemWidth = MIN(30.0, MAX(20.0, usable / MAX(1.0, count) - 2.0));
     CGFloat gap = (usable - itemWidth * count) / MAX(1.0, count - 1.0);
     for (NSUInteger i = 0; i < self.sliders.count; i++) {
         SFVerticalSlider *slider = self.sliders[i];
@@ -136,6 +137,7 @@
 - (void)selectPresetAtIndex:(NSUInteger)index {
     self.presetIndex = index;
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+    settings.eqPresetIndex = (NSInteger)index;
     settings.eqPresetName = [SFEffectPresets eqPresetTitles][index];
     const float *gains = [SFEffectPresets eqGainsForPresetAtIndex:index];
     for (NSUInteger i = 0; i < 10; i++) {

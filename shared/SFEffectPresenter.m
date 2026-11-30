@@ -9,6 +9,9 @@
 #import "SFPitchPanel.h"
 #import "SFReverbPanel.h"
 #import "SFDelayPanel.h"
+#import "SFTeslaPanel.h"
+#import "SFPhonePanel.h"
+#import "SFMaxPanel.h"
 #import "SFEffectChain.h"
 #import "SFOverlayManager.h"
 #import "SFLog.h"
@@ -30,6 +33,47 @@
     if (!panel) {
         return;
     }
+    panel.onApply = ^{
+        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+        [settings setEnabled:YES forType:type];
+        [settings save];
+        [SFEffectChain applyAllSettings];
+        [SFOverlayManager close];
+    };
+    [self showPanel:panel];
+}
+
++ (void)presentTeslaSection {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentTeslaSection];
+        });
+        return;
+    }
+    [self showPanel:[[SFTeslaPanel alloc] init]];
+}
+
++ (void)presentPhoneSection {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentPhoneSection];
+        });
+        return;
+    }
+    [self showPanel:[[SFPhonePanel alloc] init]];
+}
+
++ (void)presentMaxSection {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentMaxSection];
+        });
+        return;
+    }
+    [self showPanel:[[SFMaxPanel alloc] init]];
+}
+
++ (void)showPanel:(SFEffectPanel *)panel {
     UIView *host = [SFOverlayManager hostView];
     if (!host) {
         SFLog(@"present panel: no host view");
@@ -41,9 +85,11 @@
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     CGFloat width = MIN(CGRectGetWidth(host.bounds) - 28.0, 430.0);
-    CGFloat height = panel.panelHeight;
+    UIEdgeInsets safe = host.safeAreaInsets;
+    CGFloat availableHeight = CGRectGetHeight(host.bounds) - safe.top - safe.bottom - 24.0;
+    CGFloat height = MIN(panel.panelHeight, MAX(240.0, availableHeight));
     panel.frame = CGRectMake((CGRectGetWidth(host.bounds) - width) / 2.0,
-                             (CGRectGetHeight(host.bounds) - height) / 2.0,
+                             safe.top + (CGRectGetHeight(host.bounds) - safe.top - safe.bottom - height) / 2.0,
                              width, height);
     panel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
                              UIViewAutoresizingFlexibleRightMargin |
@@ -54,12 +100,17 @@
     panel.onCancel = ^{
         [SFOverlayManager close];
     };
-    panel.onApply = ^{
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        [settings setEnabled:YES forType:type];
-        [SFEffectChain applyAllSettings];
+    panel.onDismiss = ^{
         [SFOverlayManager close];
     };
+    if (!panel.onApply) {
+        panel.onApply = ^{
+            SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+            [settings save];
+            [SFEffectChain applyAllSettings];
+            [SFOverlayManager close];
+        };
+    }
 
     [SFOverlayManager showContentView:overlay];
     SFLog(@"panel overlay host=%@ frame=%@", NSStringFromClass(host.class),

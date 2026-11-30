@@ -21,6 +21,9 @@
 #import "SFEffectSettings.h"
 #import "SFLog.h"
 #import "SFAVPlayerProcessor.h"
+#import "SFDouyinProcessor.h"
+#import "SFAudioUnitProcessor.h"
+#import "SFMaxDSP.h"
 #include "fishhook/fishhook.h"
 
 #define SF_AQ_MAX_STATES 2
@@ -76,6 +79,11 @@ typedef struct {
     float reverbWet;
     float reverbGain;
     float combFeedback[SF_AQ_MAX_CHANNELS][SF_COMB_COUNT];
+    float balanceL;
+    float balanceR;
+    int maxEnabled;
+    SFMaxDSPParams maxParams;
+    int maxLimiter;
     int anyEffect;
 } SFParams;
 
@@ -96,6 +104,8 @@ typedef struct SF_AQState {
     UInt32 delayCapacity;
     UInt32 delayWrite;
     float delayLP[SF_AQ_MAX_CHANNELS];
+    float exciterLP[SF_AQ_MAX_CHANNELS];
+    SFMaxDSPState maxState;
 
     float *combBuffer[SF_AQ_MAX_CHANNELS][SF_COMB_COUNT];
     UInt32 combLength[SF_AQ_MAX_CHANNELS][SF_COMB_COUNT];
@@ -127,6 +137,7 @@ static volatile int gLastStep;
 static mach_timebase_info_data_t gTimebase;
 static int gCrashFD = -1;
 static volatile int gHooksAvailable = 0;
+static volatile int gStartSeen = 0;
 static volatile int gBoundSymbols = 0;
 static volatile int gLastFormatID = 0;
 static volatile int gLastFormatBits = 0;
@@ -240,6 +251,19 @@ static float SFClamp(float value, float low, float high) {
     return value;
 }
 
+// End-of-chain soft limiter: transparent below -0.45 dBFS, smooth knee above,
+// hard ceiling at 1.0. Only applied once, after every other stage.
+static inline float SFSoftLimit(float value) {
+    const float threshold = 0.95f;
+    float magnitude = fabsf(value);
+    if (magnitude <= threshold) {
+        return value;
+    }
+    float over = (magnitude - threshold) / (1.0f - threshold);
+    float limited = threshold + (1.0f - threshold) * tanhf(over);
+    return value < 0.0f ? -limited : limited;
+}
+
 static void SFComputePeaking(float sampleRate, float frequency, float gainDB,
                              float q, SFBiquadCoeff *coeff) {
     if (frequency <= 20.0f || frequency >= sampleRate * 0.49f ||
@@ -272,38 +296,42 @@ static void SFApplySettingsToState(SF_AQState *state) {
     if (!state) return;
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
     BOOL requested = settings.applyToPlayback;
-    BOOL eqEnabled = settings.eqEnabled;
-    BOOL reverbEnabled = settings.reverbEnabled;
-    BOOL delayEnabled = settings.delayEnabled;
+    BOOL eqEnabled = [settings effectiveEQEnabled];
+    float reverbValues[6] = {0};
+    float delayValues[4] = {0};
+    BOOL reverbEnabled = NO;
+    BOOL delayEnabled = NO;
+    [settings getEffectiveReverbValues:reverbValues enabled:&reverbEnabled];
+    [settings getEffectiveDelayValues:delayValues enabled:&delayEnabled];
 
     int bank = 1 - __atomic_load_n(&state->paramBank, __ATOMIC_ACQUIRE);
     SFParams *p = &state->params[bank];
     memset(p, 0, sizeof(*p));
 
     p->eqEnabled = eqEnabled;
-    p->eqGain = eqEnabled ? powf(10.0f, settings.eqGlobalGain / 20.0f) : 1.0f;
+    p->eqGain = eqEnabled ? powf(10.0f, [settings effectiveEQGlobalGain] / 20.0f) : 1.0f;
     for (NSUInteger i = 0; i < SF_EQ_BANDS; i++) {
         // Bandwidth 2.0 octaves in AUNBandEQ maps to Q = 2/3.
         SFComputePeaking((float)state->asbd.mSampleRate,
                          kSFEQBandFrequencies[i],
-                         eqEnabled ? [settings eqGainAtIndex:i] : 0.0f,
+                         eqEnabled ? [settings effectiveEQGainAtIndex:i] : 0.0f,
                          0.667f, &p->eq[i]);
     }
 
     p->delayEnabled = delayEnabled;
-    p->delayWet = delayEnabled ? SFClamp([settings delayValueAtIndex:0] / 100.0f, 0.0f, 1.0f) : 0.0f;
-    p->delayTime = SFClamp([settings delayValueAtIndex:1], 0.0f, 2.0f);
-    p->delayFeedback = SFClamp([settings delayValueAtIndex:2] / 100.0f, -0.95f, 0.95f);
-    float cutoff = [settings delayValueAtIndex:3];
+    p->delayWet = delayEnabled ? SFClamp(delayValues[0] / 100.0f, 0.0f, 1.0f) : 0.0f;
+    p->delayTime = SFClamp(delayValues[1], 0.0f, 2.0f);
+    p->delayFeedback = SFClamp(delayValues[2] / 100.0f, -0.95f, 0.95f);
+    float cutoff = delayValues[3];
     cutoff = SFClamp(cutoff, 10.0f, (float)state->asbd.mSampleRate * 0.49f);
     p->delayLPAlpha = expf(-2.0f * (float)M_PI * cutoff / (float)state->asbd.mSampleRate);
     p->delayLPAlpha = SFClamp(p->delayLPAlpha, 0.0f, 0.9999f);
 
     p->reverbEnabled = reverbEnabled;
-    p->reverbWet = reverbEnabled ? SFClamp([settings reverbValueAtIndex:0] / 100.0f, 0.0f, 1.0f) : 0.0f;
-    p->reverbGain = powf(10.0f, [settings reverbValueAtIndex:1] / 20.0f);
-    float decay0 = [settings reverbValueAtIndex:4];
-    float decayNyq = [settings reverbValueAtIndex:5];
+    p->reverbWet = reverbEnabled ? SFClamp(reverbValues[0] / 100.0f, 0.0f, 1.0f) : 0.0f;
+    p->reverbGain = powf(10.0f, reverbValues[1] / 20.0f);
+    float decay0 = reverbValues[4];
+    float decayNyq = reverbValues[5];
     float decay = SFClamp((decay0 + decayNyq) * 0.5f, 0.05f, 20.0f);
     for (UInt32 c = 0; c < state->channels; c++) {
         for (int k = 0; k < SF_COMB_COUNT; k++) {
@@ -312,7 +340,26 @@ static void SFApplySettingsToState(SF_AQState *state) {
             p->combFeedback[c][k] = SFClamp(feedback, 0.0f, 0.95f);
         }
     }
-    p->anyEffect = (eqEnabled || reverbEnabled || delayEnabled) && requested;
+
+    float balance = [settings effectiveBalance];
+    p->balanceL = balance > 0.0f ? 1.0f - balance : 1.0f;
+    p->balanceR = balance < 0.0f ? 1.0f + balance : 1.0f;
+
+    p->maxEnabled = settings.maxEnabled ? 1 : 0;
+    if (p->maxEnabled) {
+        SFMaxDSPBuild(&p->maxParams, (float)state->asbd.mSampleRate,
+                      settings.maxSub, settings.maxBass, settings.maxPresence,
+                      settings.maxAir, settings.maxExciter, settings.maxWidth,
+                      settings.maxThreshold, settings.maxRatio, settings.maxAttack,
+                      settings.maxRelease, settings.maxOutput,
+                      settings.maxCompressor ? 1 : 0);
+    } else {
+        memset(&p->maxParams, 0, sizeof(p->maxParams));
+    }
+    p->maxLimiter = (p->maxEnabled && settings.maxLimiter) ? 1 : 0;
+
+    p->anyEffect = (eqEnabled || reverbEnabled || delayEnabled ||
+                    fabsf(balance) > 0.001f || p->maxEnabled) && requested;
 
     __atomic_store_n(&state->paramBank, bank, __ATOMIC_RELEASE);
 
@@ -579,6 +626,31 @@ static void SFProcessBuffer(SF_AQState *state, AudioQueueBufferRef buffer) {
         }
     }
 
+    if (params->maxEnabled) {
+        SFMaxDSPProcess(&state->maxState, &params->maxParams, state->planes,
+                        frames, state->channels, 1);
+    }
+
+    if (params->balanceL != 1.0f || params->balanceR != 1.0f) {
+        UInt32 stereo = MIN(state->channels, (UInt32)2);
+        for (UInt32 c = 0; c < stereo; c++) {
+            float gain = (c == 0) ? params->balanceL : params->balanceR;
+            float *samples = state->planes[c];
+            for (UInt32 i = 0; i < frames; i++) {
+                samples[i] *= gain;
+            }
+        }
+    }
+
+    if (params->maxEnabled && params->maxLimiter) {
+        for (UInt32 c = 0; c < state->channels; c++) {
+            float *samples = state->planes[c];
+            for (UInt32 i = 0; i < frames; i++) {
+                samples[i] = SFSoftLimit(samples[i]);
+            }
+        }
+    }
+
     if (validate) {
         for (UInt32 c = 0; c < state->channels; c++) {
             float *samples = state->planes[c];
@@ -594,6 +666,7 @@ static void SFProcessBuffer(SF_AQState *state, AudioQueueBufferRef buffer) {
         __atomic_store_n(&state->grayFramesRemaining, remaining > 0 ? remaining : 0,
                          __ATOMIC_RELEASE);
     }
+    __atomic_add_fetch(&gSFAppliedFrames, frames, __ATOMIC_RELAXED);
 
     __atomic_store_n(&gLastStep, SF_STEP_WRITE, __ATOMIC_RELAXED);
     if (!SFWriteFloatToBuffer(state, buffer, frames)) {
@@ -752,7 +825,7 @@ static OSStatus SFEnqueueHook(AudioQueueRef queue,
                               UInt32 packetCount,
                               const AudioStreamPacketDescription *descriptions) {
     __atomic_add_fetch(&gHookHits, 1, __ATOMIC_RELAXED);
-    if (gHooksAvailable) {
+    if (gHooksAvailable && !SFDouyinIsActive()) {
         SF_AQState *state = SFStateForQueue(queue);
         if (state) SFProcessBuffer(state, buffer);
     }
@@ -762,6 +835,7 @@ static OSStatus SFEnqueueHook(AudioQueueRef queue,
 
 static OSStatus SFStartHook(AudioQueueRef queue, AudioQueueTimelineRef timeline) {
     if (!gHooksAvailable) return gOriginalStart ? gOriginalStart(queue, timeline) : noErr;
+    __atomic_store_n(&gStartSeen, 1, __ATOMIC_RELEASE);
     @try {
         SFPrepareState(queue);
     } @catch (NSException *exception) {
@@ -887,12 +961,35 @@ static void SFExceptionHandler(NSException *exception) {
     if (![SFEffectSettings sharedSettings].applyToPlayback) {
         return @"已关闭";
     }
+    NSString *auOpen = [SFAudioUnitProcessor activeStatusText];
+    if (auOpen.length > 0) {
+        return auOpen;
+    }
+    NSString *douyinStatus = [SFDouyinProcessor statusText];
+    if (douyinStatus.length > 0) {
+        return douyinStatus;
+    }
+    if ([SFAudioUnitProcessor isDouyinTarget]) {
+        NSString *auIdle = [SFAudioUnitProcessor idleStatusText];
+        if (auIdle.length > 0) {
+            return auIdle;
+        }
+    }
     NSString *avStatus = [SFAVPlayerProcessor statusText];
-    if (avStatus && ![avStatus isEqualToString:@"已关闭"]) {
+    if (avStatus.length > 0 && ![avStatus isEqualToString:@"已关闭"]) {
         return avStatus;
     }
     if (!gOriginalEnqueue || !gOriginalStart) {
         return [NSString stringWithFormat:@"直通：符号 %d/4", gBoundSymbols];
+    }
+    if (!__atomic_load_n(&gStartSeen, __ATOMIC_ACQUIRE)) {
+        // No AudioQueue has ever started: report which AVPlayer step is missing
+        // instead of parking on the AudioQueue reason.
+        NSString *diagnostic = [SFAVPlayerProcessor noStateDiagnostic];
+        if (diagnostic.length > 0) {
+            return diagnostic;
+        }
+        return @"直通：未捕获 AVPlayer";
     }
     BOOL anyState = NO;
     BOOL anyOn = NO;
@@ -925,6 +1022,10 @@ static void SFExceptionHandler(NSException *exception) {
                       gLastFormatPlanar ? @"planar " : @"", gLastFormatBits, gLastFormatChannels];
         }
         return detail;
+    }
+    NSString *auIdle = [SFAudioUnitProcessor idleStatusText];
+    if (auIdle.length > 0) {
+        return auIdle;
     }
     return @"直通：等待 AudioQueueStart";
 }

@@ -12,6 +12,8 @@
 #import <stdlib.h>
 #import <mach/mach_time.h>
 #import "SFEffectSettings.h"
+#import "SFDouyinProcessor.h"
+#import "SFMaxDSP.h"
 #import "SFLog.h"
 
 #define SF_AV_MAX_STATES 4
@@ -40,6 +42,10 @@ typedef struct {
     int reverbEnabled;
     float reverbWet, reverbGain;
     float combFeedback[SF_AV_MAX_CHANNELS][SF_AV_COMB];
+    float balanceL, balanceR;
+    int maxEnabled;
+    SFMaxDSPParams maxParams;
+    int maxLimiter;
     int anyEffect;
 } SF_AVParams;
 
@@ -52,6 +58,12 @@ typedef struct {
     float reverb[6];
     int delayEnabled;
     float delay[4];
+    float balance;
+    int maxEnabled;
+    float maxSub, maxBass, maxPresence, maxAir, maxExciter, maxWidth;
+    float maxThreshold, maxRatio, maxAttack, maxRelease, maxOutput;
+    int maxCompressor;
+    int maxLimiter;
 } SF_AVConfig;
 
 typedef struct {
@@ -71,6 +83,8 @@ typedef struct {
     UInt32 delayCapacity;
     UInt32 delayWrite;
     float delayLP[SF_AV_MAX_CHANNELS];
+    float exciterLP[SF_AV_MAX_CHANNELS];
+    SFMaxDSPState maxState;
 
     float *combBuffer[SF_AV_MAX_CHANNELS][SF_AV_COMB];
     UInt32 combLength[SF_AV_MAX_CHANNELS][SF_AV_COMB];
@@ -99,6 +113,17 @@ static mach_timebase_info_data_t gAVTimebase;
 static IMP gOriginalSetAudioMix;
 static IMP gOriginalReplaceCurrentItem;
 static IMP gOriginalInitWithAsset;
+static IMP gOriginalInitWithURL;
+static IMP gOriginalInitWithAssetKeys;
+static IMP gOriginalSetAsset;
+static IMP gOriginalPlay;
+static IMP gOriginalPlayImmediately;
+static IMP gOriginalSetRate;
+
+// Diagnostics used by +statusText / +noStateDiagnostic.
+static volatile int gAVPlayerHookHits;
+static volatile int gAVInstallAttempts;
+static volatile int gAVLastInstallStatus; // 0 none, 1 installed, 2 no audio track, 3 tap failed
 
 static const float SF_AVCombMs[SF_AV_MAX_CHANNELS][SF_AV_COMB] = {
     {29.7f, 37.1f, 41.1f, 43.7f},
@@ -119,25 +144,57 @@ static const float SF_AVAllpassMs[SF_AV_MAX_CHANNELS][SF_AV_ALLPASS] = {
 static void SF_AVLoadConfig(void) {
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
     gAVConfig.apply = settings.applyToPlayback ? 1 : 0;
-    gAVConfig.eqEnabled = settings.eqEnabled ? 1 : 0;
-    gAVConfig.eqGlobal = settings.eqGlobalGain;
+    gAVConfig.eqEnabled = [settings effectiveEQEnabled] ? 1 : 0;
+    gAVConfig.eqGlobal = [settings effectiveEQGlobalGain];
     for (int i = 0; i < SF_AV_EQ_BANDS; i++) {
-        gAVConfig.eqGains[i] = [settings eqGainAtIndex:(NSUInteger)i];
+        gAVConfig.eqGains[i] = [settings effectiveEQGainAtIndex:(NSUInteger)i];
     }
-    gAVConfig.reverbEnabled = settings.reverbEnabled ? 1 : 0;
+    float reverbValues[6] = {0};
+    BOOL reverbEnabled = NO;
+    [settings getEffectiveReverbValues:reverbValues enabled:&reverbEnabled];
+    gAVConfig.reverbEnabled = reverbEnabled ? 1 : 0;
     for (int i = 0; i < 6; i++) {
-        gAVConfig.reverb[i] = [settings reverbValueAtIndex:(NSUInteger)i];
+        gAVConfig.reverb[i] = reverbValues[i];
     }
-    gAVConfig.delayEnabled = settings.delayEnabled ? 1 : 0;
+    float delayValues[4] = {0};
+    BOOL delayEnabled = NO;
+    [settings getEffectiveDelayValues:delayValues enabled:&delayEnabled];
+    gAVConfig.delayEnabled = delayEnabled ? 1 : 0;
     for (int i = 0; i < 4; i++) {
-        gAVConfig.delay[i] = [settings delayValueAtIndex:(NSUInteger)i];
+        gAVConfig.delay[i] = delayValues[i];
     }
+    gAVConfig.balance = [settings effectiveBalance];
+    gAVConfig.maxEnabled = settings.maxEnabled ? 1 : 0;
+    gAVConfig.maxSub = settings.maxSub;
+    gAVConfig.maxBass = settings.maxBass;
+    gAVConfig.maxPresence = settings.maxPresence;
+    gAVConfig.maxAir = settings.maxAir;
+    gAVConfig.maxExciter = settings.maxExciter;
+    gAVConfig.maxWidth = settings.maxWidth;
+    gAVConfig.maxThreshold = settings.maxThreshold;
+    gAVConfig.maxRatio = settings.maxRatio;
+    gAVConfig.maxAttack = settings.maxAttack;
+    gAVConfig.maxRelease = settings.maxRelease;
+    gAVConfig.maxOutput = settings.maxOutput;
+    gAVConfig.maxCompressor = settings.maxCompressor ? 1 : 0;
+    gAVConfig.maxLimiter = (gAVConfig.maxEnabled && settings.maxLimiter) ? 1 : 0;
 }
 
 static float SF_AVClamp(float value, float low, float high) {
     if (value < low) return low;
     if (value > high) return high;
     return value;
+}
+
+static inline float SF_AVSoftLimit(float value) {
+    const float threshold = 0.95f;
+    float magnitude = fabsf(value);
+    if (magnitude <= threshold) {
+        return value;
+    }
+    float over = (magnitude - threshold) / (1.0f - threshold);
+    float limited = threshold + (1.0f - threshold) * tanhf(over);
+    return value < 0.0f ? -limited : limited;
 }
 
 static void SF_AVPeaking(float sampleRate, float frequency, float gainDB,
@@ -186,14 +243,31 @@ static void SF_AVComputeParams(SF_AVState *state, int bank) {
             p->combFeedback[c][k] = SF_AVClamp(feedback, 0, 0.95f);
         }
     }
-    p->anyEffect = (gAVConfig.eqEnabled || gAVConfig.reverbEnabled || gAVConfig.delayEnabled) &&
-                   gAVConfig.apply;
+    p->anyEffect = (gAVConfig.eqEnabled || gAVConfig.reverbEnabled || gAVConfig.delayEnabled ||
+                    fabsf(gAVConfig.balance) > 0.001f ||
+                    gAVConfig.maxEnabled) && gAVConfig.apply;
+    float balance = SF_AVClamp(gAVConfig.balance, -1.0f, 1.0f);
+    p->balanceL = balance > 0.0f ? 1.0f - balance : 1.0f;
+    p->balanceR = balance < 0.0f ? 1.0f + balance : 1.0f;
+    p->maxEnabled = gAVConfig.maxEnabled;
+    if (p->maxEnabled) {
+        SFMaxDSPBuild(&p->maxParams, (float)state->sampleRate,
+                      gAVConfig.maxSub, gAVConfig.maxBass, gAVConfig.maxPresence,
+                      gAVConfig.maxAir, gAVConfig.maxExciter, gAVConfig.maxWidth,
+                      gAVConfig.maxThreshold, gAVConfig.maxRatio, gAVConfig.maxAttack,
+                      gAVConfig.maxRelease, gAVConfig.maxOutput,
+                      gAVConfig.maxCompressor);
+    } else {
+        memset(&p->maxParams, 0, sizeof(p->maxParams));
+    }
+    p->maxLimiter = gAVConfig.maxLimiter;
     __atomic_store_n(&state->paramBank, bank, __ATOMIC_RELEASE);
 }
 
 static void SF_AVResetRuntime(SF_AVState *state) {
     memset(state->eqState, 0, sizeof(state->eqState));
     memset(state->delayLP, 0, sizeof(state->delayLP));
+    memset(state->exciterLP, 0, sizeof(state->exciterLP));
     state->delayWrite = 0;
     for (UInt32 c = 0; c < SF_AV_MAX_CHANNELS; c++) {
         for (int k = 0; k < SF_AV_COMB; k++) {
@@ -346,6 +420,29 @@ static BOOL SF_AVProcessPlanar(SF_AVState *state, float **planes, UInt32 frames)
         }
     }
 
+    if (p->maxEnabled) {
+        SFMaxDSPProcess(&state->maxState, &p->maxParams, planes, frames,
+                        state->channels, 1);
+    }
+
+    if (p->balanceL != 1.0f || p->balanceR != 1.0f) {
+        UInt32 stereo = MIN(state->channels, (UInt32)2);
+        for (UInt32 c = 0; c < stereo; c++) {
+            float gain = (c == 0) ? p->balanceL : p->balanceR;
+            for (UInt32 i = 0; i < frames; i++) {
+                planes[c][i] *= gain;
+            }
+        }
+    }
+
+    if (p->maxEnabled && p->maxLimiter) {
+        for (UInt32 c = 0; c < state->channels; c++) {
+            for (UInt32 i = 0; i < frames; i++) {
+                planes[c][i] = SF_AVSoftLimit(planes[c][i]);
+            }
+        }
+    }
+
     if (validate) {
         for (UInt32 c = 0; c < state->channels; c++) {
             for (UInt32 i = 0; i < frames; i++) {
@@ -359,6 +456,7 @@ static BOOL SF_AVProcessPlanar(SF_AVState *state, float **planes, UInt32 frames)
         int remaining = gray - (int)frames;
         __atomic_store_n(&state->grayFrames, remaining > 0 ? remaining : 0, __ATOMIC_RELEASE);
     }
+    __atomic_add_fetch(&gSFAppliedFrames, frames, __ATOMIC_RELAXED);
     return YES;
 }
 
@@ -430,6 +528,7 @@ static void SF_AVTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrame
     OSStatus status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut,
                                                          flagsOut, NULL, numberFramesOut);
     if (status != noErr) return;
+    if (SFDouyinIsActive()) return;
     SF_AVState *state = (SF_AVState *)MTAudioProcessingTapGetStorage(tap);
     if (!state || !__atomic_load_n(&state->prepared, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&state->formatOK, __ATOMIC_ACQUIRE) ||
@@ -464,23 +563,56 @@ static void SF_AVTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrame
 
 @interface AVPlayerItem (SFHooks)
 - (instancetype)sf_initWithAsset:(AVAsset *)asset;
+- (instancetype)sf_initWithURL:(NSURL *)URL;
+- (instancetype)sf_initWithAsset:(AVAsset *)asset
+       automaticallyLoadedAssetKeys:(NSArray<NSString *> *)keys;
+- (void)sf_setAsset:(AVAsset *)asset;
 - (void)sf_setAudioMix:(AVAudioMix *)mix;
 - (AVAudioMix *)sf_mixByMergingTap:(MTAudioProcessingTapRef)tap existing:(AVAudioMix *)existing;
 @end
 
 @interface AVPlayer (SFHooks)
 - (void)sf_replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item;
+- (void)sf_play;
+- (void)sf_playImmediatelyAtRate:(float)rate;
+- (void)sf_setRate:(float)rate;
 @end
 
 static const void *SFAVTapKey = &SFAVTapKey;
 
 @implementation AVPlayerItem (SFHooks)
 - (instancetype)sf_initWithAsset:(AVAsset *)asset {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
     id item = [self sf_initWithAsset:asset];
     if (item) {
         [SFAVPlayerProcessor ensureTapForItem:item attempts:50];
     }
     return item;
+}
+
+- (instancetype)sf_initWithURL:(NSURL *)URL {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
+    id item = [self sf_initWithURL:URL];
+    if (item) {
+        [SFAVPlayerProcessor ensureTapForItem:item attempts:50];
+    }
+    return item;
+}
+
+- (instancetype)sf_initWithAsset:(AVAsset *)asset
+       automaticallyLoadedAssetKeys:(NSArray<NSString *> *)keys {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
+    id item = [self sf_initWithAsset:asset automaticallyLoadedAssetKeys:keys];
+    if (item) {
+        [SFAVPlayerProcessor ensureTapForItem:item attempts:50];
+    }
+    return item;
+}
+
+- (void)sf_setAsset:(AVAsset *)asset {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
+    ((void (*)(id, SEL, AVAsset *))gOriginalSetAsset)(self, @selector(setAsset:), asset);
+    [SFAVPlayerProcessor ensureTapForItem:self attempts:50];
 }
 
 - (void)sf_setAudioMix:(AVAudioMix *)mix {
@@ -539,10 +671,32 @@ static const void *SFAVTapKey = &SFAVTapKey;
 
 @implementation AVPlayer (SFHooks)
 - (void)sf_replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
     ((void (*)(id, SEL, AVPlayerItem *))gOriginalReplaceCurrentItem)(self,
         @selector(replaceCurrentItemWithPlayerItem:), item);
     if (item) {
         [SFAVPlayerProcessor ensureTapForItem:item attempts:50];
+    }
+}
+
+- (void)sf_play {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
+    ((void (*)(id, SEL))gOriginalPlay)(self, @selector(play));
+    [SFAVPlayerProcessor kickEnsureForPlayer:self];
+}
+
+- (void)sf_playImmediatelyAtRate:(float)rate {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
+    ((void (*)(id, SEL, float))gOriginalPlayImmediately)(self,
+        @selector(playImmediatelyAtRate:), rate);
+    [SFAVPlayerProcessor kickEnsureForPlayer:self];
+}
+
+- (void)sf_setRate:(float)rate {
+    __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
+    ((void (*)(id, SEL, float))gOriginalSetRate)(self, @selector(setRate:), rate);
+    if (rate > 0.0f) {
+        [SFAVPlayerProcessor kickEnsureForPlayer:self];
     }
 }
 @end
@@ -574,14 +728,93 @@ static const void *SFAVTapKey = &SFAVTapKey;
             gOriginalReplaceCurrentItem = method_getImplementation(replace);
             method_exchangeImplementations(replace, sfReplace);
         }
-        SFLog(@"AVPlayer tap hooks installed init=%p setMix=%p replace=%p",
-              gOriginalInitWithAsset, gOriginalSetAudioMix, gOriginalReplaceCurrentItem);
+
+        Method initURL = class_getInstanceMethod([AVPlayerItem class],
+                                                 @selector(initWithURL:));
+        Method sfInitURL = class_getInstanceMethod([AVPlayerItem class],
+                                                   @selector(sf_initWithURL:));
+        if (initURL && sfInitURL) {
+            gOriginalInitWithURL = method_getImplementation(initURL);
+            method_exchangeImplementations(initURL, sfInitURL);
+        }
+
+        Method initKeys = class_getInstanceMethod(
+            [AVPlayerItem class], @selector(initWithAsset:automaticallyLoadedAssetKeys:));
+        Method sfInitKeys = class_getInstanceMethod(
+            [AVPlayerItem class], @selector(sf_initWithAsset:automaticallyLoadedAssetKeys:));
+        if (initKeys && sfInitKeys) {
+            gOriginalInitWithAssetKeys = method_getImplementation(initKeys);
+            method_exchangeImplementations(initKeys, sfInitKeys);
+        }
+
+        Method setAsset = class_getInstanceMethod([AVPlayerItem class], @selector(setAsset:));
+        Method sfSetAsset = class_getInstanceMethod([AVPlayerItem class], @selector(sf_setAsset:));
+        if (setAsset && sfSetAsset) {
+            gOriginalSetAsset = method_getImplementation(setAsset);
+            method_exchangeImplementations(setAsset, sfSetAsset);
+        }
+
+        Method play = class_getInstanceMethod([AVPlayer class], @selector(play));
+        Method sfPlay = class_getInstanceMethod([AVPlayer class], @selector(sf_play));
+        if (play && sfPlay) {
+            gOriginalPlay = method_getImplementation(play);
+            method_exchangeImplementations(play, sfPlay);
+        }
+
+        Method playNow = class_getInstanceMethod([AVPlayer class],
+                                                 @selector(playImmediatelyAtRate:));
+        Method sfPlayNow = class_getInstanceMethod([AVPlayer class],
+                                                   @selector(sf_playImmediatelyAtRate:));
+        if (playNow && sfPlayNow) {
+            gOriginalPlayImmediately = method_getImplementation(playNow);
+            method_exchangeImplementations(playNow, sfPlayNow);
+        }
+
+        Method setRate = class_getInstanceMethod([AVPlayer class], @selector(setRate:));
+        Method sfSetRate = class_getInstanceMethod([AVPlayer class], @selector(sf_setRate:));
+        if (setRate && sfSetRate) {
+            gOriginalSetRate = method_getImplementation(setRate);
+            method_exchangeImplementations(setRate, sfSetRate);
+        }
+
+        SFLog(@"AVPlayer tap hooks installed initAsset=%p initURL=%p initKeys=%p "
+              @"setAsset=%p setMix=%p replace=%p play=%p playNow=%p setRate=%p",
+              gOriginalInitWithAsset, gOriginalInitWithURL, gOriginalInitWithAssetKeys,
+              gOriginalSetAsset, gOriginalSetAudioMix, gOriginalReplaceCurrentItem,
+              gOriginalPlay, gOriginalPlayImmediately, gOriginalSetRate);
+    });
+}
+
++ (void)kickEnsureForPlayer:(AVPlayer *)player {
+    if (!player) return;
+    AVPlayerItem *item = player.currentItem;
+    if (item) {
+        [self ensureTapForItem:item attempts:50];
+        return;
+    }
+    [self kickEnsureForPlayer:player attempts:12];
+}
+
++ (void)kickEnsureForPlayer:(AVPlayer *)player attempts:(NSInteger)attempts {
+    if (!player || attempts <= 0) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        AVPlayerItem *item = player.currentItem;
+        if (item) {
+            [self ensureTapForItem:item attempts:50];
+        } else {
+            [self kickEnsureForPlayer:player attempts:attempts - 1];
+        }
     });
 }
 
 + (void)ensureTapForItem:(AVPlayerItem *)item attempts:(NSInteger)attempts {
+    __atomic_add_fetch(&gAVInstallAttempts, 1, __ATOMIC_RELAXED);
     if (!item) return;
-    if (objc_getAssociatedObject(item, SFAVTapKey)) return;
+    if (objc_getAssociatedObject(item, SFAVTapKey)) {
+        __atomic_store_n(&gAVLastInstallStatus, 1, __ATOMIC_RELEASE);
+        return;
+    }
     NSArray<AVAssetTrack *> *tracks = nil;
     @try {
         tracks = [item.asset tracksWithMediaType:AVMediaTypeAudio];
@@ -599,6 +832,7 @@ static const void *SFAVTapKey = &SFAVTapKey;
         if (fromItems.count) tracks = fromItems;
     }
     if (tracks.count == 0) {
+        __atomic_store_n(&gAVLastInstallStatus, 2, __ATOMIC_RELEASE);
         if (attempts > 0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
@@ -608,7 +842,10 @@ static const void *SFAVTapKey = &SFAVTapKey;
         return;
     }
     SF_AVState *state = SF_AVCreateState();
-    if (!state) return;
+    if (!state) {
+        __atomic_store_n(&gAVLastInstallStatus, 3, __ATOMIC_RELEASE);
+        return;
+    }
     MTAudioProcessingTapCallbacks callbacks = {
         .version = kMTAudioProcessingTapCallbacksVersion_0,
         .clientInfo = state,
@@ -624,6 +861,7 @@ static const void *SFAVTapKey = &SFAVTapKey;
                                                  &tap);
     if (status != noErr || !tap) {
         SFLog(@"AVPlayer tap create failed status=%d", (int)status);
+        __atomic_store_n(&gAVLastInstallStatus, 3, __ATOMIC_RELEASE);
         SF_AVDestroyState(state);
         return;
     }
@@ -635,6 +873,7 @@ static const void *SFAVTapKey = &SFAVTapKey;
         ((void (*)(id, SEL, AVAudioMix *))gOriginalSetAudioMix)(item,
             @selector(setAudioMix:), mix);
     }
+    __atomic_store_n(&gAVLastInstallStatus, 1, __ATOMIC_RELEASE);
     SFLog(@"AVPlayer tap installed tracks=%lu", (unsigned long)tracks.count);
 }
 
@@ -663,6 +902,9 @@ static const void *SFAVTapKey = &SFAVTapKey;
     BOOL anyOn = NO;
     BOOL anyPrepared = NO;
     BOOL anyPermanent = NO;
+    BOOL anyProcessed = NO;
+    BOOL anyBypassed = NO;
+    BOOL anyBadFormat = NO;
     int reason = 0;
     for (int i = 0; i < SF_AV_MAX_STATES; i++) {
         SF_AVState *state = __atomic_load_n(&gAVStates[i], __ATOMIC_ACQUIRE);
@@ -671,6 +913,9 @@ static const void *SFAVTapKey = &SFAVTapKey;
         if (state->prepared) anyPrepared = YES;
         if (state->realtimeOn) anyOn = YES;
         if (state->permanent) { anyPermanent = YES; reason = state->reason; }
+        if (__atomic_load_n(&state->processed, __ATOMIC_RELAXED) > 0) anyProcessed = YES;
+        if (__atomic_load_n(&state->bypassed, __ATOMIC_RELAXED) > 0) anyBypassed = YES;
+        if (state->prepared && !state->formatOK) anyBadFormat = YES;
     }
     if (!any) return nil;
     if (anyPermanent) {
@@ -684,15 +929,33 @@ static const void *SFAVTapKey = &SFAVTapKey;
             return @"直通：AVPlayer 灰度自检中";
         }
     }
-    if (anyOn) return @"打开：AVPlayer 接管";
-    if (!anyPrepared) return @"直通：AVPlayer 等待音频";
-    for (int i = 0; i < SF_AV_MAX_STATES; i++) {
-        SF_AVState *state = __atomic_load_n(&gAVStates[i], __ATOMIC_ACQUIRE);
-        if (state && state->prepared && !state->formatOK) {
-            return @"直通：AVPlayer 格式不支持";
-        }
+    if (anyOn) return @"打开：AVPlayer tap 已装";
+    if (anyBadFormat) return @"直通：AVPlayer 格式不支持";
+    BOOL configAny = gAVConfig.eqEnabled || gAVConfig.reverbEnabled ||
+                     gAVConfig.delayEnabled || gAVConfig.maxEnabled ||
+                     fabsf(gAVConfig.balance) > 0.001f;
+    if (anyPrepared && !anyProcessed && !anyBypassed) {
+        return configAny ? @"直通：AVPlayer tap 无回调"
+                         : @"直通：AVPlayer 无已启用效果";
     }
+    if (!anyPrepared) return @"直通：AVPlayer 等待音频";
     return @"直通：AVPlayer 无已启用效果";
+}
+
++ (BOOL)isAVPlayerInvolved {
+    return __atomic_load_n(&gAVPlayerHookHits, __ATOMIC_ACQUIRE) > 0;
+}
+
++ (nullable NSString *)noStateDiagnostic {
+    int attempts = __atomic_load_n(&gAVInstallAttempts, __ATOMIC_ACQUIRE);
+    if (attempts == 0) {
+        return [self isAVPlayerInvolved] ? @"直通：AVPlayer 未捕获条目" : nil;
+    }
+    int status = __atomic_load_n(&gAVLastInstallStatus, __ATOMIC_ACQUIRE);
+    if (status == 2) return @"直通：AVPlayer 无音频轨";
+    if (status == 3) return @"直通：AVPlayer tap 安装失败";
+    if (status == 1) return @"直通：AVPlayer 等待音频";
+    return @"直通：AVPlayer 未捕获条目";
 }
 
 @end

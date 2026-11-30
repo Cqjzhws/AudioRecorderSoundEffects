@@ -20,6 +20,8 @@
 - (instancetype)init {
     self = [super initWithTitle:@"变调" panelHeight:222.0];
     if (self) {
+        [self setTitleSymbol:@"tuningfork" color:[UIColor systemGreenColor]];
+        [self addEnableToggleForType:SFEffectTypePitch];
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
 
         _slider = [[UISlider alloc] initWithFrame:CGRectZero];
@@ -55,8 +57,6 @@
                forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_resetButton];
 
-        SFEffectSettings *fresh = [SFEffectSettings sharedSettings];
-        fresh.pitchCents = kSFPitchDefault;
         [self updateValueLabel];
         [SFEffectChain applyAllSettings];
     }

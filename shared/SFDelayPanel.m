@@ -15,8 +15,10 @@
 @implementation SFDelayPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"延迟" panelHeight:252.0];
+    self = [super initWithTitle:@"延迟" panelHeight:316.0];
     if (self) {
+        [self setTitleSymbol:@"clock.arrow.circlepath" color:[UIColor systemPurpleColor]];
+        [self addEnableToggleForType:SFEffectTypeDelay];
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         float mins[4] = {0.0f, 0.0f, -100.0f, 10.0f};
         float maxs[4] = {100.0f, 2.0f, 100.0f, [[SFEffectChain sharedChain] delayLowCutMaximum]};
@@ -27,6 +29,10 @@
                 [[SFVerticalSlider alloc] initWithCaption:kSFDelayCaptions[i]];
             slider.minimumValue = mins[i];
             slider.maximumValue = maxs[i];
+            slider.resetValue = kSFDelayDefaults[i];
+            slider.valueFormatter = ^NSString *(float value) {
+                return [NSString stringWithFormat:@"%.3g", value];
+            };
             slider.value = [settings delayValueAtIndex:i];
             __weak typeof(self) weakSelf = self;
             slider.onValueChanged = ^(float value) {
@@ -39,14 +45,6 @@
             [sliders addObject:slider];
         }
         _sliders = sliders;
-
-        // Fresh Delay unit defaults, as in the original addDelay flow.
-        SFEffectSettings *fresh = [SFEffectSettings sharedSettings];
-        for (NSUInteger i = 0; i < 4; i++) {
-            [fresh setDelayValue:kSFDelayDefaults[i] atIndex:i];
-            [sliders[i] setValueSilently:kSFDelayDefaults[i]];
-        }
-        [SFEffectChain applyAllSettings];
     }
     return self;
 }
@@ -57,8 +55,8 @@
     CGFloat slidersHeight = content.size.height - 14.0;
     CGFloat margin = 26.0;
     CGFloat count = (CGFloat)self.sliders.count;
-    CGFloat itemWidth = 44.0;
     CGFloat usable = self.bounds.size.width - margin * 2.0;
+    CGFloat itemWidth = MIN(46.0, MAX(32.0, usable / MAX(1.0, count) - 2.0));
     CGFloat gap = (usable - itemWidth * count) / MAX(1.0, count - 1.0);
     for (NSUInteger i = 0; i < self.sliders.count; i++) {
         SFVerticalSlider *slider = self.sliders[i];

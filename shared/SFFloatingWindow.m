@@ -7,9 +7,10 @@
 #import "SFFloatingWindow.h"
 #import "SFEffectsMenu.h"
 #import "SFOverlayManager.h"
+#import "SFEffectChain.h"
 #import "SFLog.h"
 
-static NSString *const SFBuildTag = @"v4.0-1130";
+static NSString *const SFBuildTag = @"v4.13-1130";
 static NSString *const SFFloatingDefaultsSuite = @"com.trae.soundeffects.overlay";
 static NSString *const SFFloatingXRatioKey = @"SFButtonXRatio";
 static NSString *const SFFloatingYRatioKey = @"SFButtonYRatio";
@@ -19,9 +20,31 @@ static const CGFloat SFFloatingButtonSize = 58.0;
 /// Button subclass that logs hit-testing so we can see whether the host window
 /// actually routes touches to it.
 @interface SFFloatingButtonView : UIView
+@property (nonatomic, copy) void (^onTouchActivityChanged)(BOOL active);
 @end
 
 @implementation SFFloatingButtonView
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    if (self.onTouchActivityChanged) {
+        self.onTouchActivityChanged(YES);
+    }
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    if (self.onTouchActivityChanged) {
+        self.onTouchActivityChanged(NO);
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    if (self.onTouchActivityChanged) {
+        self.onTouchActivityChanged(NO);
+    }
+}
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
@@ -48,6 +71,8 @@ static const CGFloat SFFloatingButtonSize = 58.0;
 @property (nonatomic, assign) CGFloat buttonYRatio;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL positionLoaded;
+@property (nonatomic, assign) NSTimeInterval lastTapTime;
+@property (nonatomic, assign) CGPoint lastTapPoint;
 @property (nonatomic, strong) NSTimer *keepOnTopTimer;
 - (void)installButtonIfNeeded;
 - (void)refreshHostAndPosition;
@@ -101,6 +126,31 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     }
 }
 
+- (void)setButtonActive:(BOOL)active {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(fadeButtonToIdle)
+                                               object:nil];
+    [UIView animateWithDuration:0.15
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.floatingButton.alpha = active ? 1.0 : 0.35;
+    } completion:nil];
+}
+
+- (void)scheduleIdleFade {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(fadeButtonToIdle)
+                                               object:nil];
+    [self performSelector:@selector(fadeButtonToIdle) withObject:nil afterDelay:3.0];
+}
+
+- (void)fadeButtonToIdle {
+    [UIView animateWithDuration:0.4 animations:^{
+        self.floatingButton.alpha = 0.35;
+    }];
+}
+
 - (void)hostDidChange:(__unused NSNotification *)note {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self refreshHostAndPosition];
@@ -117,6 +167,12 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     [self installButtonIfNeeded];
     [self refreshHostAndPosition];
     self.floatingButton.hidden = NO;
+    self.floatingButton.alpha = 0.35;
+    static dispatch_once_t onceApply;
+    dispatch_once(&onceApply, ^{
+        // Push the persisted settings into whichever chain is already alive.
+        [SFEffectChain applyAllSettings];
+    });
     SFLog(@"showFloatingButton final frame=%@ superview=%@",
           NSStringFromCGRect(self.floatingButton.frame),
           NSStringFromClass(self.floatingButton.superview.class));
@@ -144,7 +200,9 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     button.layer.shadowRadius = 5.0;
     button.layer.shadowOffset = CGSizeMake(0, 2);
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 10, SFFloatingButtonSize, 20)];
+    UILabel *title = [[UILabel alloc]
+        initWithFrame:CGRectMake(0, (SFFloatingButtonSize - 20.0) / 2.0,
+                                 SFFloatingButtonSize, 20)];
     title.text = @"音效";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
@@ -152,32 +210,23 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     title.userInteractionEnabled = NO;
     [button addSubview:title];
 
-    UILabel *version = [[UILabel alloc] initWithFrame:CGRectMake(0, 32, SFFloatingButtonSize, 14)];
-    version.text = SFBuildTag;
-    version.textColor = [UIColor colorWithRed:0.388 green:0.667 blue:0.918 alpha:1.0];
-    version.font = [UIFont systemFontOfSize:7.0 weight:UIFontWeightMedium];
-    version.textAlignment = NSTextAlignmentCenter;
-    version.adjustsFontSizeToFitWidth = YES;
-    version.minimumScaleFactor = 0.5;
-    version.userInteractionEnabled = NO;
-    [button addSubview:version];
+    button.alpha = 0.35;
+    __weak typeof(self) weakSelf = self;
+    button.onTouchActivityChanged = ^(BOOL active) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf setButtonActive:active];
+        if (!active) {
+            [strongSelf scheduleIdleFade];
+        }
+    };
 
-    UITapGestureRecognizer *singleTap =
-        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(primaryTapped)];
-    singleTap.numberOfTapsRequired = 1;
-    [button addGestureRecognizer:singleTap];
-
-    UITapGestureRecognizer *tripleTap =
-        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(fallbackTapped)];
-    tripleTap.numberOfTapsRequired = 3;
-    [button addGestureRecognizer:tripleTap];
-    [singleTap requireGestureRecognizerToFail:tripleTap];
-
-    UILongPressGestureRecognizer *longPress =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressed:)];
-    longPress.minimumPressDuration = 0.55;
-    longPress.allowableMovement = 12.0;
-    [button addGestureRecognizer:longPress];
+    UITapGestureRecognizer *tap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
+    tap.numberOfTapsRequired = 1;
+    [button addGestureRecognizer:tap];
 
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -336,20 +385,46 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     [SFOverlayManager registerFloatingButton:self.floatingButton];
 }
 
+- (void)handleTap:(UITapGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateEnded) {
+        return;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    CGPoint point = [recognizer locationInView:self.floatingButton];
+    BOOL isDoubleTap = self.lastTapTime > 0.0 &&
+                       now - self.lastTapTime <= 0.30 &&
+                       fabs(point.x - self.lastTapPoint.x) <= 30.0 &&
+                       fabs(point.y - self.lastTapPoint.y) <= 30.0;
+    if (isDoubleTap) {
+        self.lastTapTime = 0.0;
+        [self scheduleIdleFade];
+        [self openEffectsMenuWithReason:@"double tap"];
+    } else {
+        self.lastTapTime = now;
+        self.lastTapPoint = point;
+    }
+}
+
 - (void)primaryTapped {
-    SFLog(@"gesture: single tap");
-    [self openEffectsMenuWithReason:@"single tap"];
+    SFLog(@"gesture: single tap (ignored)");
+    [self scheduleIdleFade];
 }
 
 - (void)fallbackTapped {
     SFLog(@"gesture: triple tap");
+    [self scheduleIdleFade];
     [self openEffectsMenuWithReason:@"triple tap"];
 }
 
 - (void)longPressed:(UILongPressGestureRecognizer *)recognizer {
     if (recognizer.state == UIGestureRecognizerStateBegan) {
         SFLog(@"gesture: long press");
+        [self setButtonActive:YES];
         [self openEffectsMenuWithReason:@"long press"];
+    } else if (recognizer.state == UIGestureRecognizerStateEnded ||
+               recognizer.state == UIGestureRecognizerStateCancelled ||
+               recognizer.state == UIGestureRecognizerStateFailed) {
+        [self scheduleIdleFade];
     }
 }
 
@@ -360,6 +435,7 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     }
     if (pan.state == UIGestureRecognizerStateBegan) {
         self.lastPanCenter = self.floatingButton.center;
+        [self setButtonActive:YES];
         SFLog(@"gesture: pan begin center=%@", NSStringFromCGPoint(self.lastPanCenter));
     }
     CGPoint translation = [pan translationInView:host];
@@ -383,6 +459,7 @@ static const CGFloat SFFloatingButtonSize = 58.0;
             self.buttonYRatio = 0.5;
         }
         [self savePositionRatios];
+        [self scheduleIdleFade];
         SFLog(@"gesture: pan end center=%@ ratio=(%.3f,%.3f)",
               NSStringFromCGPoint(center), self.buttonXRatio, self.buttonYRatio);
     }

@@ -11,8 +11,15 @@
 #import <unistd.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <string.h>
 #import "SFEngineInjector.h"
-#import "SFFloatingWindow.h"
+#import "SFGlobalGesture.h"
+#import "SFDouyinProcessor.h"
+#import "SFAudioUnitProcessor.h"
+#import "SFAwemePlusLoader.h"
+#import "SFDownloadHostTracker.h"
 #import "SFLog.h"
 
 @interface AVAudioEngine (SFInjection)
@@ -72,26 +79,109 @@
 
 @end
 
-static void SFInjectShowFloatingButton(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[SFFloatingWindow sharedWindow] showFloatingButton];
-    });
+static volatile int gAwemePlusLoaded;
+
+BOOL SFAwemePlusIsLoaded(void) {
+    return gAwemePlusLoaded != 0;
+}
+
+NSString *SFAwemePlusStatusText(void) {
+    return NSClassFromString(@"APMenu") ? @"已加载" : @"未加载";
+}
+
+static BOOL SFAwemePlusAlreadyLoaded(void) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "AwemePlus")) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void SFAwemePlusAddCandidate(NSMutableArray<NSString *> *paths,
+                                    NSString *directory) {
+    if (directory.length == 0) {
+        return;
+    }
+    NSString *path = [directory stringByAppendingPathComponent:@"AwemePlus.dylib"];
+    if (path) {
+        [paths addObject:path];
+    }
+}
+
+static void SFAwemePlusLoadPlugin(void) {
+    if (SFAwemePlusAlreadyLoaded()) {
+        __atomic_store_n(&gAwemePlusLoaded, 1, __ATOMIC_RELEASE);
+        SFLog(@"AwemePlus already loaded");
+        return;
+    }
+
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+
+    Dl_info info;
+    if (dladdr((void *)&SFAwemePlusLoadPlugin, &info) && info.dli_fname) {
+        NSString *selfPath = [NSString stringWithUTF8String:info.dli_fname];
+        SFAwemePlusAddCandidate(paths, [selfPath stringByDeletingLastPathComponent]);
+    }
+
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *appsRoot = @"/var/containers/Bundle/Application";
+    NSArray<NSString *> *containers = [fileManager contentsOfDirectoryAtPath:appsRoot
+                                                                       error:NULL];
+    for (NSString *container in containers) {
+        NSString *appDir = [[appsRoot stringByAppendingPathComponent:container]
+                            stringByAppendingPathComponent:@"抖音.app"];
+        SFAwemePlusAddCandidate(paths, appDir);
+        SFAwemePlusAddCandidate(paths, [appDir stringByAppendingPathComponent:@"Frameworks"]);
+    }
+
+    NSArray<NSString *> *jbDirectories = @[
+        @"/var/jb/usr/lib/TrollFools",
+        @"/var/jb/Library/TrollFools",
+        @"/var/jb/usr/lib",
+        @"/var/jb/Library/Inject",
+        @"/var/jb/Library/MobileSubstrate/DynamicLibraries"
+    ];
+    for (NSString *directory in jbDirectories) {
+        SFAwemePlusAddCandidate(paths, directory);
+    }
+
+    NSString *bundlePath = [NSBundle mainBundle].bundlePath;
+    SFAwemePlusAddCandidate(paths, bundlePath);
+    SFAwemePlusAddCandidate(paths, [bundlePath stringByAppendingPathComponent:@"Frameworks"]);
+
+    for (NSString *path in paths) {
+        if (![fileManager fileExistsAtPath:path]) {
+            continue;
+        }
+        void *handle = dlopen(path.fileSystemRepresentation,
+                              RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+        if (handle) {
+            __atomic_store_n(&gAwemePlusLoaded, 1, __ATOMIC_RELEASE);
+            SFLog(@"AwemePlus active at %@", path);
+            return;
+        }
+        handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (handle) {
+            __atomic_store_n(&gAwemePlusLoaded, 1, __ATOMIC_RELEASE);
+            SFLog(@"AwemePlus loaded from %@", path);
+            return;
+        }
+        const char *error = dlerror();
+        SFLog(@"AwemePlus dlopen failed at %@: %s", path,
+              error ?: "unknown error");
+    }
+    SFLog(@"AwemePlus not found (%lu candidates)", (unsigned long)paths.count);
 }
 
 __attribute__((constructor))
 static void SFInjectInitialize(void) {
-    SFLog(@"inject ctor build v4.0-1130 pid=%d", getpid());
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:UIApplicationDidBecomeActiveNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(__unused NSNotification *note) {
-            SFInjectShowFloatingButton();
-        }];
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        SFInjectShowFloatingButton();
-    });
+    SFLog(@"inject ctor build v4.21-1130 pid=%d", getpid());
+    SFAwemePlusLoadPlugin();
+    [SFDownloadHostTracker start];
+    [SFAudioUnitProcessor start];
+    [SFDouyinProcessor start];
+    [SFGlobalGesture start];
 }

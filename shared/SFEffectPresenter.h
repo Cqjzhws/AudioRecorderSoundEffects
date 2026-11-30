@@ -12,6 +12,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (void)presentEffect:(SFEffectType)type
    fromViewController:(nullable UIViewController *)viewController;
++ (void)presentTeslaSection;
++ (void)presentPhoneSection;
++ (void)presentMaxSection;
 
 @end
 

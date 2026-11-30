@@ -6,6 +6,7 @@
 #import "SFEffectChain.h"
 #import "SFAudioQueueProcessor.h"
 #import "SFAVPlayerProcessor.h"
+#import "SFDouyinProcessor.h"
 #import <AudioToolbox/AudioToolbox.h>
 
 // AUNBandEQ parameter ids (same values used by EQView / FreqSlider).
@@ -63,6 +64,7 @@ static NSHashTable *SFEffectChainInstances;
     }
     [SFAudioQueueProcessor applyCurrentSettings];
     [SFAVPlayerProcessor applyCurrentSettings];
+    [SFDouyinProcessor applyCurrentSettings];
 }
 
 + (instancetype)sharedChain {
@@ -225,7 +227,8 @@ static NSHashTable *SFEffectChainInstances;
 - (void)applySettings {
     SFEffectSettings *s = [SFEffectSettings sharedSettings];
 
-    // EQ
+    // EQ (section-aware: standard 10-band, Tesla 5-band groups, iPhone curves)
+    BOOL eqEnabled = [s effectiveEQEnabled];
     AudioUnit eq = self.eqUnit.audioUnit;
     for (NSUInteger i = 0; i < 10; i++) {
         [self setParameter:SFNBandEQBypassBand + (AudioUnitParameterID)i on:eq value:0.0f];
@@ -233,45 +236,51 @@ static NSHashTable *SFEffectChainInstances;
         [self setParameter:SFNBandEQFrequency + (AudioUnitParameterID)i on:eq
                      value:kSFEQBandFrequencies[i]];
         [self setParameter:SFNBandEQGain + (AudioUnitParameterID)i on:eq
-                     value:s.eqEnabled ? [s eqGainAtIndex:i] : 0.0f];
+                     value:eqEnabled ? [s effectiveEQGainAtIndex:i] : 0.0f];
         [self setParameter:SFNBandEQBandwidth + (AudioUnitParameterID)i on:eq value:2.0f];
     }
     [self setParameter:SFNBandEQGlobalGain on:eq
-                 value:s.eqEnabled ? s.eqGlobalGain : 0.0f];
+                 value:eqEnabled ? [s effectiveEQGlobalGain] : 0.0f];
 
-    // Pitch
+    // Pitch (always the standard setting)
     self.pitchUnit.pitch = s.pitchEnabled ? s.pitchCents : 0.0f;
 
-    // Reverb2
+    // Reverb2 (section-aware: Tesla immersion / iPhone 平衡音)
+    float reverbValues[6] = {0};
+    BOOL reverbEnabled = NO;
+    [s getEffectiveReverbValues:reverbValues enabled:&reverbEnabled];
     if (self.reverbUnit) {
         AudioUnit unit = self.reverbUnit.audioUnit;
-        if (s.reverbEnabled) {
-            [self setParameter:SFReverb2DryWetMix on:unit value:[s reverbValueAtIndex:0]];
-            [self setParameter:SFReverb2Gain on:unit value:[s reverbValueAtIndex:1]];
-            [self setParameter:SFReverb2MinDelayTime on:unit value:[s reverbValueAtIndex:2]];
-            [self setParameter:SFReverb2MaxDelayTime on:unit value:[s reverbValueAtIndex:3]];
-            [self setParameter:SFReverb2DecayTimeAt0Hz on:unit value:[s reverbValueAtIndex:4]];
-            [self setParameter:SFReverb2DecayTimeAtNyquist on:unit value:[s reverbValueAtIndex:5]];
+        if (reverbEnabled) {
+            [self setParameter:SFReverb2DryWetMix on:unit value:reverbValues[0]];
+            [self setParameter:SFReverb2Gain on:unit value:reverbValues[1]];
+            [self setParameter:SFReverb2MinDelayTime on:unit value:reverbValues[2]];
+            [self setParameter:SFReverb2MaxDelayTime on:unit value:reverbValues[3]];
+            [self setParameter:SFReverb2DecayTimeAt0Hz on:unit value:reverbValues[4]];
+            [self setParameter:SFReverb2DecayTimeAtNyquist on:unit value:reverbValues[5]];
         } else {
             [self setParameter:SFReverb2DryWetMix on:unit value:0.0f];
         }
     } else if (self.reverbFallbackUnit) {
-        self.reverbFallbackUnit.wetDryMix = s.reverbEnabled ? [s reverbValueAtIndex:0] : 0.0f;
+        self.reverbFallbackUnit.wetDryMix = reverbEnabled ? reverbValues[0] : 0.0f;
     }
 
-    // Delay
+    // Delay (always the standard setting except in the iPhone section)
+    float delayValues[4] = {0};
+    BOOL delayEnabled = NO;
+    [s getEffectiveDelayValues:delayValues enabled:&delayEnabled];
     if (self.delayUnit) {
         AudioUnit unit = self.delayUnit.audioUnit;
-        if (s.delayEnabled) {
-            [self setParameter:SFDelayDryWetMix on:unit value:[s delayValueAtIndex:0]];
-            [self setParameter:SFDelayDelayTime on:unit value:[s delayValueAtIndex:1]];
-            [self setParameter:SFDelayFeedback on:unit value:[s delayValueAtIndex:2]];
-            [self setParameter:SFDelayLowPassCutoff on:unit value:[s delayValueAtIndex:3]];
+        if (delayEnabled) {
+            [self setParameter:SFDelayDryWetMix on:unit value:delayValues[0]];
+            [self setParameter:SFDelayDelayTime on:unit value:delayValues[1]];
+            [self setParameter:SFDelayFeedback on:unit value:delayValues[2]];
+            [self setParameter:SFDelayLowPassCutoff on:unit value:delayValues[3]];
         } else {
             [self setParameter:SFDelayDryWetMix on:unit value:0.0f];
         }
     } else if (self.delayFallbackUnit) {
-        self.delayFallbackUnit.wetDryMix = s.delayEnabled ? [s delayValueAtIndex:0] : 0.0f;
+        self.delayFallbackUnit.wetDryMix = delayEnabled ? delayValues[0] : 0.0f;
     }
 }
 
