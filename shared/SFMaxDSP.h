@@ -311,12 +311,14 @@ static inline void SFMaxDSPProcess(SFMaxDSPState *state,
             } else {
                 envelope = release * envelope + (1.0f - release) * peak;
             }
-            float envDb = 20.0f * log10f(envelope + 1e-9f);
+            // log2f/exp2f are much cheaper than log10f/powf and the scaling
+            // factors are exact identities.
+            float envDb = 6.020599913f * log2f(envelope + 1e-9f);
             float targetDb = 0.0f;
             if (envDb > threshold) {
                 targetDb = (threshold - envDb) * (1.0f - 1.0f / ratio);
             }
-            float targetGain = powf(10.0f, targetDb / 20.0f);
+            float targetGain = exp2f(targetDb * 0.1660964047f);
             if (targetGain < gain) {
                 gain = attack * gain + (1.0f - attack) * targetGain;
             } else {

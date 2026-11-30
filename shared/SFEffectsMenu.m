@@ -269,7 +269,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [self addSubview:_card];
 
         UILabel *header = [[UILabel alloc] initWithFrame:CGRectZero];
-        header.text = @"音效";
+        header.text = @"最强音效调试";
         header.textColor = [UIColor colorWithWhite:0.62 alpha:1.0];
         header.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
         header.textAlignment = NSTextAlignmentCenter;
@@ -642,7 +642,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
-    SFLog(@"effects menu build v4.22-1130 open");
+    SFLog(@"effects menu build v4.28-1130 open");
     __block SFEffectsMenuView *menu = nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
@@ -765,7 +765,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [menu updateStatusText:[self statusText]];
     }];
 
-    menu = [[SFEffectsMenuView alloc] initWithTitles:titles version:@"v4.22-1130"];
+    menu = [[SFEffectsMenuView alloc] initWithTitles:titles version:@"v4.28-1130"];
     SFVisibleEffectsMenu = menu;
     [menu setApplyOn:[SFEffectSettings sharedSettings].applyToPlayback];
     menu.statusProvider = ^NSString *{

@@ -34,8 +34,10 @@ NSString *const kSFDelayCaptions[4] = {
 NSString *const kSFTeslaBandCaptions[5] = {
     @"低音", @"中低音", @"中音", @"中高音", @"高音"
 };
-NSString *const kSFTeslaPresetNames[5] = {
-    @"原车默认", @"人声清晰", @"低音增强", @"DJ 电音", @"古典"
+NSString *const kSFTeslaPresetNames[SF_TESLA_PRESET_COUNT] = {
+    @"原车默认", @"人声清晰", @"低音增强", @"DJ 电音", @"古典",
+    @"电影院", @"现场", @"环绕", @"深夜",
+    @"杜比全景声", @"3D 环绕", @"音乐厅", @"宽银幕"
 };
 NSString *const kSFTeslaImmersionNames[3] = {@"关", @"标准", @"高"};
 
@@ -47,14 +49,33 @@ NSString *const kSFPhoneLevelNames[4] = {@"关", @"弱", @"中", @"强"};
 //   中音   -> 2k / 4k Hz        (bands 4,5)
 //   中高音 -> 8k / 16k Hz       (bands 6,7)
 //   高音   -> 32k / 64k Hz      (bands 8,9)
-static const float kSFTeslaPresetGains[5][5] = {
-    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f},   // 原车默认
-    {-1.0f, 1.0f, 3.0f, 2.0f, 0.0f},  // 人声清晰
-    {6.0f, 4.0f, 0.0f, -1.0f, 0.0f},  // 低音增强
-    {7.0f, 3.0f, -1.0f, 2.0f, 4.0f},  // DJ 电音
-    {2.0f, 1.0f, 0.0f, 1.0f, 2.0f}    // 古典
+static const float kSFTeslaPresetGains[SF_TESLA_PRESET_COUNT][5] = {
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f},        // 原车默认
+    {-1.0f, 1.0f, 3.0f, 2.0f, 0.0f},       // 人声清晰
+    {3.0f, 1.0f, 0.0f, -1.0f, 0.0f},       // 低音增强（已压低电平）
+    {3.0f, 1.0f, -1.0f, 1.0f, 1.0f},       // DJ 电音（已压低电平）
+    {2.0f, 1.0f, 0.0f, 1.0f, 2.0f},        // 古典
+    {3.0f, 1.0f, -1.0f, 0.5f, 1.0f},       // 电影院
+    {2.0f, 1.0f, 0.0f, 1.5f, 0.5f},        // 现场
+    {2.0f, 1.0f, -1.0f, 1.5f, 1.5f},       // 环绕
+    {1.5f, 0.5f, 0.0f, -1.5f, -2.0f},      // 深夜
+    {1.5f, 0.5f, 0.0f, 0.5f, 0.5f},        // 杜比全景声
+    {2.0f, 1.0f, -1.0f, 1.0f, 1.0f},       // 3D 环绕
+    {1.5f, 0.5f, 0.0f, 0.5f, 1.0f},        // 音乐厅
+    {2.0f, 1.0f, -1.0f, 1.0f, 1.0f}        // 宽银幕
 };
-static const NSInteger kSFTeslaPresetImmersion[5] = {0, 1, 0, 2, 1};
+static const NSInteger kSFTeslaPresetImmersion[SF_TESLA_PRESET_COUNT] = {
+    0, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1
+};
+static const float kSFTeslaPresetWidth[SF_TESLA_PRESET_COUNT] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0.65f, 1.0f, 0.5f, 0.8f
+};
+static const float kSFTeslaPresetCrossfeed[SF_TESLA_PRESET_COUNT] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0.15f, 0.28f, 0.12f, 0.20f
+};
+static const float kSFTeslaPresetHaasMs[SF_TESLA_PRESET_COUNT] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4.0f, 8.0f, 11.0f, 3.0f
+};
 
 // iPhone headphone accommodation: per-band dB at level 3 before the master
 // strength is applied. 平衡音 is a broad tonal lift, 音域 focuses 500 Hz-4 kHz,
@@ -127,6 +148,9 @@ NSString *const kSFEQBandCaptions[11] = {
         _teslaFade = 0.0f;
         _teslaPresetIndex = 0;
         _teslaPresetName = @"原车默认";
+        _teslaSpatialWidth = 0.0f;
+        _teslaCrossfeed = 0.0f;
+        _teslaHaasMs = 0.0f;
         _phoneTone = 0;
         _phoneVocal = 0;
         _phoneBrightness = 0;
@@ -195,6 +219,25 @@ NSString *const kSFEQBandCaptions[11] = {
     _teslaFade = [defaults floatForKey:@"SFTeslaFade"];
     _teslaPresetIndex = [defaults integerForKey:@"SFTeslaPresetIndex"];
     _teslaPresetName = [defaults stringForKey:@"SFTeslaPresetName"] ?: @"原车默认";
+    _teslaSpatialWidth = [defaults floatForKey:@"SFTeslaSpatialWidth"];
+    _teslaCrossfeed = [defaults floatForKey:@"SFTeslaCrossfeed"];
+    _teslaHaasMs = [defaults floatForKey:@"SFTeslaHaasMs"];
+    // Migrate the two presets whose old gains were hot enough to clip.
+    if (_teslaPresetIndex >= 0 && _teslaPresetIndex < SF_TESLA_PRESET_COUNT) {
+        static const float oldBass[5] = {6.0f, 4.0f, 0.0f, -1.0f, 0.0f};
+        static const float oldDJ[5] = {7.0f, 3.0f, -1.0f, 2.0f, 4.0f};
+        BOOL matchBass = YES;
+        BOOL matchDJ = YES;
+        for (NSUInteger i = 0; i < 5; i++) {
+            if (fabsf(_teslaGains[i] - oldBass[i]) > 0.001f) matchBass = NO;
+            if (fabsf(_teslaGains[i] - oldDJ[i]) > 0.001f) matchDJ = NO;
+        }
+        if (matchBass || matchDJ) {
+            for (NSUInteger i = 0; i < 5; i++) {
+                _teslaGains[i] = kSFTeslaPresetGains[_teslaPresetIndex][i];
+            }
+        }
+    }
     _phoneTone = [defaults integerForKey:@"SFPhoneTone"];
     _phoneVocal = [defaults integerForKey:@"SFPhoneVocal"];
     _phoneBrightness = [defaults integerForKey:@"SFPhoneBrightness"];
@@ -271,6 +314,9 @@ NSString *const kSFEQBandCaptions[11] = {
     [defaults setFloat:_teslaFade forKey:@"SFTeslaFade"];
     [defaults setInteger:_teslaPresetIndex forKey:@"SFTeslaPresetIndex"];
     [defaults setObject:_teslaPresetName ?: @"原车默认" forKey:@"SFTeslaPresetName"];
+    [defaults setFloat:_teslaSpatialWidth forKey:@"SFTeslaSpatialWidth"];
+    [defaults setFloat:_teslaCrossfeed forKey:@"SFTeslaCrossfeed"];
+    [defaults setFloat:_teslaHaasMs forKey:@"SFTeslaHaasMs"];
     [defaults setInteger:_phoneTone forKey:@"SFPhoneTone"];
     [defaults setInteger:_phoneVocal forKey:@"SFPhoneVocal"];
     [defaults setInteger:_phoneBrightness forKey:@"SFPhoneBrightness"];
@@ -316,6 +362,9 @@ NSString *const kSFEQBandCaptions[11] = {
     _teslaFade = 0.0f;
     _teslaPresetIndex = 0;
     _teslaPresetName = @"原车默认";
+    _teslaSpatialWidth = 0.0f;
+    _teslaCrossfeed = 0.0f;
+    _teslaHaasMs = 0.0f;
     _phoneTone = 0;
     _phoneVocal = 0;
     _phoneBrightness = 0;
@@ -395,6 +444,9 @@ NSString *const kSFEQBandCaptions[11] = {
         @"teslaFade": @(_teslaFade),
         @"teslaPresetIndex": @(_teslaPresetIndex),
         @"teslaPresetName": _teslaPresetName ?: @"原车默认",
+        @"teslaSpatialWidth": @(_teslaSpatialWidth),
+        @"teslaCrossfeed": @(_teslaCrossfeed),
+        @"teslaHaasMs": @(_teslaHaasMs),
         @"phoneTone": @(_phoneTone),
         @"phoneVocal": @(_phoneVocal),
         @"phoneBrightness": @(_phoneBrightness),
@@ -442,6 +494,9 @@ NSString *const kSFEQBandCaptions[11] = {
         _teslaFade = [snapshot[@"teslaFade"] floatValue];
         _teslaPresetIndex = [snapshot[@"teslaPresetIndex"] integerValue];
         _teslaPresetName = snapshot[@"teslaPresetName"] ?: @"原车默认";
+        _teslaSpatialWidth = [snapshot[@"teslaSpatialWidth"] floatValue];
+        _teslaCrossfeed = [snapshot[@"teslaCrossfeed"] floatValue];
+        _teslaHaasMs = [snapshot[@"teslaHaasMs"] floatValue];
         _phoneTone = [snapshot[@"phoneTone"] integerValue];
         _phoneVocal = [snapshot[@"phoneVocal"] integerValue];
         _phoneBrightness = [snapshot[@"phoneBrightness"] integerValue];
@@ -475,13 +530,16 @@ NSString *const kSFEQBandCaptions[11] = {
 }
 
 - (void)applyTeslaPresetAtIndex:(NSInteger)index {
-    if (index < 0 || index >= 5) {
+    if (index < 0 || index >= SF_TESLA_PRESET_COUNT) {
         return;
     }
     for (NSUInteger i = 0; i < 5; i++) {
         _teslaGains[i] = kSFTeslaPresetGains[index][i];
     }
     _teslaImmersion = kSFTeslaPresetImmersion[index];
+    _teslaSpatialWidth = kSFTeslaPresetWidth[index];
+    _teslaCrossfeed = kSFTeslaPresetCrossfeed[index];
+    _teslaHaasMs = kSFTeslaPresetHaasMs[index];
     _teslaPresetIndex = index;
     _teslaPresetName = kSFTeslaPresetNames[index];
     _teslaEnabled = YES;
@@ -524,7 +582,28 @@ NSString *const kSFEQBandCaptions[11] = {
 }
 
 - (float)effectiveEQGlobalGain {
-    return _eqEnabled ? _eqGlobalGain : 0.0f;
+    float gain = _eqEnabled ? _eqGlobalGain : 0.0f;
+    // Tesla presets boost bass/presence heavily; give back proportional
+    // headroom here so loud tracks do not hit the limiter and clip.
+    if (_teslaEnabled) {
+        float positive = 0.0f;
+        for (NSUInteger i = 0; i < 5; i++) {
+            if (_teslaGains[i] > 0.0f) {
+                positive += _teslaGains[i];
+            }
+        }
+        if (positive > 0.0f) {
+            gain -= MIN(5.0f, positive * 0.35f);
+        }
+        // Spatial widening/cross-feed/Haas also raise peak energy; make room.
+        float spatialTrim = _teslaSpatialWidth * 4.0f +
+                            _teslaCrossfeed * 6.0f +
+                            _teslaHaasMs * 0.10f;
+        if (spatialTrim > 0.0f) {
+            gain -= MIN(8.0f, spatialTrim);
+        }
+    }
+    return gain;
 }
 
 - (float)effectiveEQGainAtIndex:(NSUInteger)band {

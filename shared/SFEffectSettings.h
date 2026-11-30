@@ -42,7 +42,8 @@ extern NSString * _Nonnull const kSFDelayCaptions[4];
 
 // Tesla 5-band EQ: captions, one-tap preset names, immersion levels.
 extern NSString * _Nonnull const kSFTeslaBandCaptions[5];
-extern NSString * _Nonnull const kSFTeslaPresetNames[5];
+#define SF_TESLA_PRESET_COUNT 13
+extern NSString * _Nonnull const kSFTeslaPresetNames[SF_TESLA_PRESET_COUNT];
 extern NSString * _Nonnull const kSFTeslaImmersionNames[3];
 
 // iPhone headphone accommodation levels: 关 / 弱 / 中 / 强.
@@ -92,6 +93,10 @@ extern NSString * _Nonnull const kSFPhoneLevelNames[4];
 @property (nonatomic, assign) float teslaFade;         // kept for UI, not applied
 @property (nonatomic, assign) NSInteger teslaPresetIndex;
 @property (nonatomic, copy) NSString *teslaPresetName;
+// Spatial (Tesla immersive presets): M/S width, cross-feed, Haas delay.
+@property (nonatomic, assign) float teslaSpatialWidth;  // 0..1
+@property (nonatomic, assign) float teslaCrossfeed;     // 0..0.35
+@property (nonatomic, assign) float teslaHaasMs;        // 0..12 ms
 
 - (float)teslaGainAtIndex:(NSUInteger)index;
 - (void)setTeslaGain:(float)value atIndex:(NSUInteger)index;

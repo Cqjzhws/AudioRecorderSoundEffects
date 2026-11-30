@@ -27,7 +27,7 @@
 @implementation SFTeslaPanel
 
 - (instancetype)init {
-    self = [super initWithTitle:@"特斯拉专区" panelHeight:500.0];
+    self = [super initWithTitle:@"特斯拉专区" panelHeight:565.0];
     if (self) {
         [self setTitleSymbol:@"car.fill" color:[UIColor systemRedColor]];
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
@@ -44,7 +44,7 @@
         [self addSubview:enableTitle];
 
         NSMutableArray<UIButton *> *presetButtons = [NSMutableArray array];
-        for (NSUInteger i = 0; i < 5; i++) {
+        for (NSUInteger i = 0; i < SF_TESLA_PRESET_COUNT; i++) {
             UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
             [button setTitle:kSFTeslaPresetNames[i] forState:UIControlStateNormal];
             button.titleLabel.font = [UIFont systemFontOfSize:10.5];
@@ -191,12 +191,21 @@
     y += 34.0;
 
     CGFloat gap = 5.0;
-    CGFloat buttonWidth = (width - 24.0 - gap * 4.0) / 5.0;
-    for (NSUInteger i = 0; i < self.presetButtons.count; i++) {
-        self.presetButtons[i].frame = CGRectMake(12.0 + i * (buttonWidth + gap), y,
-                                                 buttonWidth, 28);
+    NSUInteger presetCount = self.presetButtons.count;
+    NSUInteger columns = 5;
+    CGFloat buttonHeight = 26.0;
+    CGFloat rowGap = 4.0;
+    CGFloat buttonWidth = (width - 24.0 - gap * (CGFloat)(columns - 1)) / (CGFloat)columns;
+    for (NSUInteger i = 0; i < presetCount; i++) {
+        NSUInteger row = i / columns;
+        NSUInteger column = i % columns;
+        self.presetButtons[i].frame =
+            CGRectMake(12.0 + (CGFloat)column * (buttonWidth + gap),
+                       y + (CGFloat)row * (buttonHeight + rowGap),
+                       buttonWidth, buttonHeight);
     }
-    y += 34.0;
+    NSUInteger presetRows = (presetCount + columns - 1) / columns;
+    y += (CGFloat)presetRows * (buttonHeight + rowGap) + 4.0;
 
     UILabel *immersionTitle = (UILabel *)[self viewWithTag:302];
     immersionTitle.frame = CGRectMake(18.0, y + 5.0, 60.0, 20.0);

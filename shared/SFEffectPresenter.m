@@ -34,8 +34,9 @@
         return;
     }
     panel.onApply = ^{
+        // Keep the current enable state: "应用" must not force a disabled
+        // effect back on.
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        [settings setEnabled:YES forType:type];
         [settings save];
         [SFEffectChain applyAllSettings];
         [SFOverlayManager close];

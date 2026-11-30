@@ -125,8 +125,11 @@
     BOOL on = ![settings isEnabledForType:self.enableType];
     [settings setEnabled:on forType:self.enableType];
     [settings save];
-    [SFEffectChain applyAllSettings];
+    // The toggle takes effect immediately, so refresh the panel's cancel
+    // snapshot too: leaving via 取消 must not silently turn the effect back on.
+    self.snapshot = [settings snapshot];
     [self refreshEnableToggle];
+    [SFEffectChain applyAllSettings];
 }
 
 - (void)setTitleSymbol:(NSString *)symbolName color:(UIColor *)color {
