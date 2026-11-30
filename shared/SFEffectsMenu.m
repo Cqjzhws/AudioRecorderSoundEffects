@@ -20,7 +20,6 @@
 @interface SFEffectsMenu ()
 + (void)presentDownloadMenuWithFeedback:(void (^)(NSString *text))feedback;
 + (NSString *)bypassTitle:(BOOL)on;
-+ (NSString *)effectToggleTitle:(NSString *)name enabled:(BOOL)enabled;
 @end
 
 static BOOL SFIsDownloadHost(id object) {
@@ -602,10 +601,6 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     return [NSString stringWithFormat:@"处理旁路 · %@", on ? @"开" : @"关"];
 }
 
-+ (NSString *)effectToggleTitle:(NSString *)name enabled:(BOOL)enabled {
-    return [NSString stringWithFormat:@"%@ · %@", name, enabled ? @"开" : @"关"];
-}
-
 + (NSString *)statusText {
     SFEffectSettings *settings = [SFEffectSettings sharedSettings];
     static uint64_t lastFrames = 0;
@@ -647,7 +642,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         return;
     }
 
-    SFLog(@"effects menu build v4.21-1130 open");
+    SFLog(@"effects menu build v4.22-1130 open");
     __block SFEffectsMenuView *menu = nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
@@ -738,38 +733,6 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         }];
     }
 
-    SFEffectSettings *toggleSettings = [SFEffectSettings sharedSettings];
-    [titles addObject:[self effectToggleTitle:@"混响" enabled:toggleSettings.reverbEnabled]];
-    [actions addObject:^{
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        BOOL on = !settings.reverbEnabled;
-        settings.reverbEnabled = on;
-        [settings save];
-        [SFEffectChain applyAllSettings];
-        [menu showFeedback:(on ? @"混响：开" : @"混响：关")];
-        [menu updateStatusText:[self statusText]];
-    }];
-    [titles addObject:[self effectToggleTitle:@"延迟" enabled:toggleSettings.delayEnabled]];
-    [actions addObject:^{
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        BOOL on = !settings.delayEnabled;
-        settings.delayEnabled = on;
-        [settings save];
-        [SFEffectChain applyAllSettings];
-        [menu showFeedback:(on ? @"延迟：开" : @"延迟：关")];
-        [menu updateStatusText:[self statusText]];
-    }];
-    [titles addObject:[self effectToggleTitle:@"变调" enabled:toggleSettings.pitchEnabled]];
-    [actions addObject:^{
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        BOOL on = !settings.pitchEnabled;
-        settings.pitchEnabled = on;
-        [settings save];
-        [SFEffectChain applyAllSettings];
-        [menu showFeedback:(on ? @"变调：开" : @"变调：关")];
-        [menu updateStatusText:[self statusText]];
-    }];
-
     [titles addObject:@"混响"];
     [actions addObject:^{
         [SFEffectPresenter presentEffect:SFEffectTypeReverb fromViewController:nil];
@@ -802,7 +765,7 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [menu updateStatusText:[self statusText]];
     }];
 
-    menu = [[SFEffectsMenuView alloc] initWithTitles:titles version:@"v4.21-1130"];
+    menu = [[SFEffectsMenuView alloc] initWithTitles:titles version:@"v4.22-1130"];
     SFVisibleEffectsMenu = menu;
     [menu setApplyOn:[SFEffectSettings sharedSettings].applyToPlayback];
     menu.statusProvider = ^NSString *{

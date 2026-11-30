@@ -178,7 +178,7 @@ static void SFAwemePlusLoadPlugin(void) {
 
 __attribute__((constructor))
 static void SFInjectInitialize(void) {
-    SFLog(@"inject ctor build v4.21-1130 pid=%d", getpid());
+    SFLog(@"inject ctor build v4.22-1130 pid=%d", getpid());
     SFAwemePlusLoadPlugin();
     [SFDownloadHostTracker start];
     [SFAudioUnitProcessor start];
