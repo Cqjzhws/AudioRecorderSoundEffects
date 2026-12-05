@@ -21,6 +21,42 @@ void SFDReportSampleRate(double sampleRate);
 // Pure C check usable from realtime callbacks (no ObjC message send).
 BOOL SFDouyinIsActive(void);
 
+// Set when the audio path notices it has no parameter snapshot yet (first
+// callback) or when the playback owner changes.  A main-thread pump consumes
+// it and publishes the current settings.
+void SFDRequestSettingsApply(void);
+BOOL SFDConsumeSettingsApplyRequest(void);
+
+// Level meter: the audio thread publishes pre/post RMS atomically; UI polls.
+void SFMeterPublish(float inRms, float outRms);
+BOOL SFMeterRead(float * _Nullable inRms, float * _Nullable outRms);
+
+typedef struct {
+    uint64_t lastCallbackNs;
+    uint64_t totalBlocks;
+    uint64_t processedBlocks;
+    float inPeak;
+    float outPeak;
+    int snapshotValid;
+    int pathId;
+    int realtimeOn;
+    int permanent;
+    int reason;
+    int formatBad;
+    int pathSkips;
+    int ownerSkips;
+    int skippedAudible;
+    int stateResets;
+    int ownerChanges;
+} SFDTelemetry;
+
+BOOL SFDReadTelemetry(SFDTelemetry * _Nullable out);
+// level 2: reset owner/path/dedupe; level 3: also rebuild runtime state.
+void SFDSelfHealRequest(int level);
+BOOL SFDMeterRepairActive(void);
+void SFDMarkRepair(void);
+void SFDForceReinstallHooks(void);
+
 @interface SFDouyinProcessor : NSObject
 
 // Starts the background retry that swizzles the AwemeCore setters once the
@@ -31,15 +67,6 @@ BOOL SFDouyinIsActive(void);
 
 // YES while this path owns the audio and effects are actually running.
 + (BOOL)isActive;
-
-// nil when AwemeCore was never seen (other hosts are unaffected).
-+ (nullable NSString *)statusText;
-
-// Current peak / limiter gain / duplicate-skip counters for the status line.
-+ (NSString *)diagnosticsText;
-
-// Processing time, degrade mode, transient count and auto-isolation stage.
-+ (NSString *)performanceText;
 
 @end
 

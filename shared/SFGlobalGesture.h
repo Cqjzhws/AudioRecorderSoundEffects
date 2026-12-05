@@ -2,7 +2,7 @@
 //  SFGlobalGesture.h
 //  AudioRecorderSoundEffects
 //
-//  Window-level double-tap that opens the combined effects/download panel.
+//  Window-level long press (0.6 s) that opens the combined effects/download panel.
 //
 
 #import <Foundation/Foundation.h>

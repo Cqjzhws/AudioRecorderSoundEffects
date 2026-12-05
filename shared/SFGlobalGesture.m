@@ -5,11 +5,12 @@
 
 #import "SFGlobalGesture.h"
 #import "SFEffectsMenu.h"
+#import "SFMeterHUD.h"
 #import "SFOverlayManager.h"
 #import "SFLog.h"
 
 @interface SFGlobalGesture () <UIGestureRecognizerDelegate>
-@property (nonatomic, weak) UITapGestureRecognizer *recognizer;
+@property (nonatomic, weak) UILongPressGestureRecognizer *recognizer;
 @property (nonatomic, weak) UIView *hostView;
 @end
 
@@ -65,26 +66,29 @@
         [self.recognizer.view removeGestureRecognizer:self.recognizer];
         self.recognizer = nil;
     }
-    UITapGestureRecognizer *tap =
-        [[UITapGestureRecognizer alloc] initWithTarget:self
-                                                action:@selector(handleDoubleTap:)];
-    tap.numberOfTapsRequired = 2;
-    tap.cancelsTouchesInView = NO;
-    tap.delegate = self;
-    [host addGestureRecognizer:tap];
-    self.recognizer = tap;
+    UILongPressGestureRecognizer *press =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                      action:@selector(handleLongPress:)];
+    press.minimumPressDuration = 0.6;
+    press.allowableMovement = 12.0;
+    press.cancelsTouchesInView = NO;
+    press.delaysTouchesBegan = NO;
+    press.delaysTouchesEnded = NO;
+    press.delegate = self;
+    [host addGestureRecognizer:press];
+    self.recognizer = press;
     self.hostView = host;
-    SFLog(@"global double-tap installed on %@", NSStringFromClass(host.class));
+    SFLog(@"global long-press installed on %@", NSStringFromClass(host.class));
 }
 
-- (void)handleDoubleTap:(UITapGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateEnded) {
+- (void)handleLongPress:(UILongPressGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) {
         return;
     }
     if ([SFOverlayManager isOpen]) {
         return;
     }
-    SFLog(@"global double tap -> effects panel");
+    SFLog(@"global long press -> effects panel");
     [SFEffectsMenu toggleWithBufferEditHandler:nil];
 }
 
@@ -97,18 +101,15 @@
     }
     UIView *limit = gestureRecognizer.view;
     for (UIView *view = touch.view; view; view = view.superview) {
+        // Never steal touches from buttons/switches (including our own menu
+        // and floating button).
         if ([view isKindOfClass:[UIControl class]]) {
             return NO;
         }
-        for (UIGestureRecognizer *other in view.gestureRecognizers) {
-            if (other == gestureRecognizer) {
-                continue;
-            }
-            if ([other isKindOfClass:[UITapGestureRecognizer class]] &&
-                ((UITapGestureRecognizer *)other).numberOfTapsRequired >= 2) {
-                // The host already owns a double tap here (e.g. like/collect).
-                return NO;
-            }
+        // The HUD owns its drag/tap gestures; never let the global long-press
+        // compete with them (that also prevented dragging near the top edge).
+        if ([view isKindOfClass:[SFMeterHUD class]]) {
+            return NO;
         }
         if (view == limit) {
             break;
@@ -119,7 +120,10 @@
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    if ([other isKindOfClass:[UITapGestureRecognizer class]]) {
+    // A host pan/swipe means the user is scrolling the feed, not summoning
+    // the panel: let the host win so navigation stays untouched.
+    if ([other isKindOfClass:[UIPanGestureRecognizer class]] ||
+        [other isKindOfClass:[UISwipeGestureRecognizer class]]) {
         return NO;
     }
     return YES;

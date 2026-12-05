@@ -3,7 +3,7 @@
 //  AudioRecorderSoundEffects
 //
 //  Best-effort realtime AudioQueue takeover: hooks AudioQueueEnqueueBuffer and
-//  processes LPCM buffers in place with AUNBandEQ -> Reverb2 -> Delay.
+//  processes LPCM buffers in place with a Tesla-driven biquad EQ and reverb.
 //
 
 #import <Foundation/Foundation.h>
@@ -14,9 +14,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Called on the main thread whenever SFEffectSettings change.
 + (void)applyCurrentSettings;
-
-// 已关闭 / 直通 / 打开 / 已停用
-+ (NSString *)realtimeStatusText;
 
 @end
 

@@ -55,6 +55,28 @@ static __weak UIView *SFCurrentHostView;
     return nil;
 }
 
+// Log only when the resolved host actually changes. hostView is polled at
+// 25 Hz by the HUD, so logging every call wrote hundreds of MB to disk and
+// stalled the main thread long enough to glitch audio.
+static void SFLogHostChange(UIView *view) {
+    static __weak UIView *lastView;
+    static NSString *lastDesc;
+    if (!view) {
+        return;
+    }
+    NSString *desc = [NSString stringWithFormat:@"%@ level=%.1f bounds=%@",
+                      NSStringFromClass(view.class),
+                      [view isKindOfClass:[UIWindow class]]
+                          ? ((UIWindow *)view).windowLevel : 0.0,
+                      NSStringFromCGRect(view.bounds)];
+    if (lastView == view && [lastDesc isEqualToString:desc]) {
+        return;
+    }
+    lastView = view;
+    lastDesc = desc;
+    SFLog(@"host: %@", desc);
+}
+
 + (UIView *)hostView {
     if (![NSThread isMainThread]) {
         SFLog(@"hostView called off main thread");
@@ -63,25 +85,19 @@ static __weak UIView *SFCurrentHostView;
 
     UIWindow *keyWindow = [self sceneKeyWindow];
     if (keyWindow) {
-        SFLog(@"host: scene key window %@ level=%.1f bounds=%@",
-              NSStringFromClass(keyWindow.class), keyWindow.windowLevel,
-              NSStringFromCGRect(keyWindow.bounds));
+        SFLogHostChange(keyWindow);
         return keyWindow;
     }
 
     UIWindow *appKeyWindow = UIApplication.sharedApplication.keyWindow;
     if (appKeyWindow && !appKeyWindow.hidden && appKeyWindow.alpha > 0.01) {
-        SFLog(@"host: UIApplication.keyWindow %@ level=%.1f bounds=%@",
-              NSStringFromClass(appKeyWindow.class), appKeyWindow.windowLevel,
-              NSStringFromCGRect(appKeyWindow.bounds));
+        SFLogHostChange(appKeyWindow);
         return appKeyWindow;
     }
 
     for (UIWindow *window in [self allWindows]) {
         if (!window.hidden && window.alpha > 0.01) {
-            SFLog(@"host: visible window %@ level=%.1f bounds=%@",
-                  NSStringFromClass(window.class), window.windowLevel,
-                  NSStringFromCGRect(window.bounds));
+            SFLogHostChange(window);
             return window;
         }
     }

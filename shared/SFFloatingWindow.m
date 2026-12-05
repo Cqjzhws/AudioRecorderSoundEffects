@@ -228,6 +228,14 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     tap.numberOfTapsRequired = 1;
     [button addGestureRecognizer:tap];
 
+    UILongPressGestureRecognizer *press =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                      action:@selector(longPressed:)];
+    press.minimumPressDuration = 0.6;
+    press.allowableMovement = 12.0;
+    press.cancelsTouchesInView = NO;
+    [button addGestureRecognizer:press];
+
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
     pan.cancelsTouchesInView = NO;
@@ -389,20 +397,9 @@ static const CGFloat SFFloatingButtonSize = 58.0;
     if (recognizer.state != UIGestureRecognizerStateEnded) {
         return;
     }
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    CGPoint point = [recognizer locationInView:self.floatingButton];
-    BOOL isDoubleTap = self.lastTapTime > 0.0 &&
-                       now - self.lastTapTime <= 0.30 &&
-                       fabs(point.x - self.lastTapPoint.x) <= 30.0 &&
-                       fabs(point.y - self.lastTapPoint.y) <= 30.0;
-    if (isDoubleTap) {
-        self.lastTapTime = 0.0;
-        [self scheduleIdleFade];
-        [self openEffectsMenuWithReason:@"double tap"];
-    } else {
-        self.lastTapTime = now;
-        self.lastTapPoint = point;
-    }
+    // A single tap only keeps the button visible; opening the menu is a
+    // 0.6 s long press now, so a double tap can no longer trigger it.
+    [self scheduleIdleFade];
 }
 
 - (void)primaryTapped {

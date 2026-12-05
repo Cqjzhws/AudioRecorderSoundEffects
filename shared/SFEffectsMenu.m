@@ -10,220 +10,17 @@
 #import "SFOverlayManager.h"
 #import "SFTheme.h"
 #import "SFLog.h"
-#import "SFAudioQueueProcessor.h"
-#import "SFAwemePlusLoader.h"
-#import "SFDownloadHostTracker.h"
-#import "SFDouyinProcessor.h"
-#import "SFMaxDSP.h"
-#import <objc/message.h>
+#import "SFMeterView.h"
+#import "SFContactCard.h"
+#import "SFLicense.h"
+#import "SFHelp.h"
+#import "SFSlider.h"
 
-@interface SFEffectsMenu ()
-+ (void)presentDownloadMenuWithFeedback:(void (^)(NSString *text))feedback;
-+ (NSString *)bypassTitle:(BOOL)on;
-@end
-
-static BOOL SFIsDownloadHost(id object) {
-    if (!object) {
-        return NO;
+static NSString *SFMeterStyleName(NSInteger style) {    switch (style) {
+        case 2: return @"霓虹脉冲";
+        case 9: return @"幻彩细线";
+        default: return @"经典电平条";
     }
-    NSArray<NSString *> *names = @[@"AWEPlayInteractionViewController",
-                                   @"AWEAwemePlayInteractionInteractor",
-                                   @"AFDPureModePageTapController",
-                                   @"AWETeenPureModePageTapController"];
-    NSString *className = NSStringFromClass([object class]);
-    if ([names containsObject:className]) {
-        return YES;
-    }
-    for (NSString *name in names) {
-        Class cls = NSClassFromString(name);
-        if (cls && [object isKindOfClass:cls]) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-static id SFFindDownloadHostIn(UIViewController *controller, NSMutableSet *visited) {
-    if (!controller || [visited containsObject:controller]) {
-        return nil;
-    }
-    [visited addObject:controller];
-    if (SFIsDownloadHost(controller)) {
-        return controller;
-    }
-    for (NSString *key in @[@"interactor", @"context", @"playerContext"]) {
-        SEL selector = NSSelectorFromString(key);
-        if ([controller respondsToSelector:selector]) {
-            id value = nil;
-            @try {
-                value = [controller valueForKey:key];
-            } @catch (__unused NSException *exception) {
-                value = nil;
-            }
-            if (SFIsDownloadHost(value)) {
-                return value;
-            }
-        }
-    }
-    if (controller.presentedViewController) {
-        id found = SFFindDownloadHostIn(controller.presentedViewController, visited);
-        if (found) return found;
-    }
-    for (UIViewController *child in controller.childViewControllers) {
-        id found = SFFindDownloadHostIn(child, visited);
-        if (found) return found;
-    }
-    if ([controller isKindOfClass:[UINavigationController class]]) {
-        for (UIViewController *child in ((UINavigationController *)controller).viewControllers) {
-            id found = SFFindDownloadHostIn(child, visited);
-            if (found) return found;
-        }
-    }
-    if ([controller isKindOfClass:[UITabBarController class]]) {
-        for (UIViewController *child in ((UITabBarController *)controller).viewControllers) {
-            id found = SFFindDownloadHostIn(child, visited);
-            if (found) return found;
-        }
-    }
-    if ([controller isKindOfClass:[UISplitViewController class]]) {
-        for (UIViewController *child in ((UISplitViewController *)controller).viewControllers) {
-            id found = SFFindDownloadHostIn(child, visited);
-            if (found) return found;
-        }
-    }
-    return nil;
-}
-
-static UIWindow *SFKeyWindow(void) {
-    for (UIWindow *window in [UIApplication sharedApplication].windows) {
-        if (window.isKeyWindow) {
-            return window;
-        }
-    }
-    return [UIApplication sharedApplication].windows.firstObject;
-}
-
-static UIViewController *SFTopVisibleController(void) {
-    UIViewController *controller = SFKeyWindow().rootViewController;
-    while (controller) {
-        if (controller.presentedViewController) {
-            controller = controller.presentedViewController;
-            continue;
-        }
-        if ([controller isKindOfClass:[UINavigationController class]]) {
-            UIViewController *top = ((UINavigationController *)controller).topViewController;
-            if (top && top != controller) {
-                controller = top;
-                continue;
-            }
-        }
-        if ([controller isKindOfClass:[UITabBarController class]]) {
-            UIViewController *selected = ((UITabBarController *)controller).selectedViewController;
-            if (selected && selected != controller) {
-                controller = selected;
-                continue;
-            }
-        }
-        break;
-    }
-    return controller;
-}
-
-static NSString *gSFDownloadStatus;
-
-static BOOL SFHostHasAwemeData(id host) {
-    if (!host) {
-        return NO;
-    }
-    NSArray<NSString *> *keys = @[@"awemeModel", @"model", @"currentAwemeModel",
-                                  @"aweme", @"viewModel", @"dataSource",
-                                  @"context", @"playerContext", @"interactor",
-                                  @"_awemeModel"];
-    for (NSString *key in keys) {
-        @try {
-            id value = [host valueForKey:key];
-            if (value && value != [NSNull null]) {
-                return YES;
-            }
-        } @catch (__unused NSException *exception) {
-        }
-    }
-    return NO;
-}
-
-static void SFFindPresentedControllers(UIViewController *controller,
-                                       NSMutableSet *visited, id *latest) {
-    if (!controller || [visited containsObject:controller]) {
-        return;
-    }
-    [visited addObject:controller];
-    UIViewController *presented = controller.presentedViewController;
-    if (presented) {
-        *latest = presented;
-        SFFindPresentedControllers(presented, visited, latest);
-    }
-    for (UIViewController *child in controller.childViewControllers) {
-        SFFindPresentedControllers(child, visited, latest);
-    }
-    if ([controller isKindOfClass:[UINavigationController class]]) {
-        for (UIViewController *child in ((UINavigationController *)controller).viewControllers) {
-            SFFindPresentedControllers(child, visited, latest);
-        }
-    }
-    if ([controller isKindOfClass:[UITabBarController class]]) {
-        for (UIViewController *child in ((UITabBarController *)controller).viewControllers) {
-            SFFindPresentedControllers(child, visited, latest);
-        }
-    }
-}
-
-static id SFCurrentPresentedModal(void) {
-    id latest = nil;
-    for (UIWindow *window in [UIApplication sharedApplication].windows) {
-        NSMutableSet *visited = [NSMutableSet set];
-        SFFindPresentedControllers(window.rootViewController, visited, &latest);
-    }
-    return latest;
-}
-
-static NSString *SFFindVideoURL(id host) {
-    NSMutableArray *objects = [NSMutableArray array];
-    if (host) [objects addObject:host];
-    for (NSString *key in @[@"awemeModel", @"model", @"currentAwemeModel", @"aweme"]) {
-        @try {
-            id value = [host valueForKey:key];
-            if (value) [objects addObject:value];
-        } @catch (__unused NSException *exception) {
-        }
-    }
-    for (id object in objects) {
-        for (NSString *key in @[@"videoURL", @"playURL", @"url"]) {
-            @try {
-                id value = [object valueForKey:key];
-                if ([value isKindOfClass:[NSString class]] && [value length] > 0) {
-                    return value;
-                }
-                if ([value isKindOfClass:[NSURL class]]) {
-                    return [(NSURL *)value absoluteString];
-                }
-            } @catch (__unused NSException *exception) {
-            }
-        }
-        @try {
-            id video = [object valueForKey:@"video"];
-            id playAddr = [video valueForKey:@"playAddr"];
-            id urls = [playAddr valueForKey:@"urlList"];
-            if ([urls isKindOfClass:[NSArray class]] && [urls count] > 0) {
-                id first = [urls firstObject];
-                if ([first isKindOfClass:[NSString class]]) return first;
-                if ([first isKindOfClass:[NSURL class]]) {
-                    return [(NSURL *)first absoluteString];
-                }
-            }
-        } @catch (__unused NSException *exception) {
-        }
-    }
-    return nil;
 }
 
 @interface SFEffectsMenuView : UIView <UIGestureRecognizerDelegate>
@@ -232,16 +29,17 @@ static NSString *SFFindVideoURL(id host) {
 @property (nonatomic, copy) void (^onSelect)(NSUInteger index);
 @property (nonatomic, strong) NSMutableArray<UIButton *> *itemButtons;
 @property (nonatomic, strong) UIButton *cancelButton;
-@property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *feedbackLabel;
-@property (nonatomic, strong) UILabel *applyValueLabel;
-@property (nonatomic, copy) NSString *(^statusProvider)(void);
-@property (nonatomic, strong) NSTimer *statusTimer;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, UISwitch *> *rowSwitches;
+@property (nonatomic, strong) UISlider *opacitySlider;
+@property (nonatomic, strong) SFMeterView *meterView;
 - (instancetype)initWithTitles:(NSArray<NSString *> *)titles version:(NSString *)version;
-- (void)updateStatusText:(NSString *)text;
 - (void)showFeedback:(NSString *)text;
 - (void)setApplyOn:(BOOL)on;
-- (void)startStatusTimer;
+- (void)setHudOn:(BOOL)on;
+- (void)setItemTitle:(NSString *)title atIndex:(NSUInteger)index;
+- (void)showContactCard;
+- (void)showActivation;
 @end
 
 static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
@@ -277,30 +75,37 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         [_card addSubview:header];
 
         UILabel *versionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        versionLabel.text = version;
+        versionLabel.text = [NSString stringWithFormat:@"%@ · 隔壁老王作品", version];
         versionLabel.textColor = [UIColor colorWithWhite:0.48 alpha:1.0];
         versionLabel.font = [UIFont systemFontOfSize:9.0];
         versionLabel.textAlignment = NSTextAlignmentCenter;
         versionLabel.tag = 103;
         [_card addSubview:versionLabel];
 
-        _statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _statusLabel.tag = 101;
-        _statusLabel.numberOfLines = 6;
-        _statusLabel.font = [UIFont systemFontOfSize:9.5];
-        _statusLabel.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
-        _statusLabel.textAlignment = NSTextAlignmentLeft;
-        [_card addSubview:_statusLabel];
+        _meterView = [[SFMeterView alloc] init];
+        [_card addSubview:_meterView];
 
         _feedbackLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _feedbackLabel.tag = 102;
         _feedbackLabel.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightMedium];
         _feedbackLabel.textColor = [SFTheme accentColor];
         _feedbackLabel.textAlignment = NSTextAlignmentRight;
         _feedbackLabel.alpha = 0.0;
         [_card addSubview:_feedbackLabel];
 
+        UIButton *cardClose = [UIButton buttonWithType:UIButtonTypeSystem];
+        cardClose.tag = 104;
+        [cardClose setTitle:@"✕" forState:UIControlStateNormal];
+        [cardClose setTitleColor:[UIColor colorWithWhite:0.62 alpha:1.0]
+                        forState:UIControlStateNormal];
+        cardClose.titleLabel.font =
+            [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        [cardClose addTarget:self
+                      action:@selector(cancelTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+        [_card addSubview:cardClose];
+
         _itemButtons = [NSMutableArray array];
+        _rowSwitches = [NSMutableDictionary dictionary];
         for (NSUInteger i = 0; i < _titles.count; i++) {
             UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
             button.tag = (NSInteger)i;
@@ -322,14 +127,28 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
             }
             button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
             button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
-            if (i == 0) {
-                _applyValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-                _applyValueLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-                _applyValueLabel.textColor = [SFTheme accentColor];
-                _applyValueLabel.textAlignment = NSTextAlignmentRight;
-                _applyValueLabel.userInteractionEnabled = NO;
-                _applyValueLabel.text = @"关";
-                [button addSubview:_applyValueLabel];
+            if (i == 0 || [_titles[i] hasPrefix:@"悬浮动态条"]) {
+                // Capsule toggle, no on/off text.
+                UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+                toggle.onTintColor = [SFTheme accentColor];
+                toggle.transform = CGAffineTransformMakeScale(0.82f, 0.82f);
+                toggle.tag = (NSInteger)i;
+                [toggle addTarget:self
+                           action:@selector(rowSwitchChanged:)
+                 forControlEvents:UIControlEventValueChanged];
+                [button addSubview:toggle];
+                _rowSwitches[@(i)] = toggle;
+            }
+            if ([_titles[i] hasPrefix:@"电平透明度"]) {
+                UISlider *slider = [[SFSlider alloc] initWithFrame:CGRectZero];
+                slider.minimumValue = 0.2f;
+                slider.maximumValue = 1.0f;
+                slider.value = [SFEffectSettings sharedSettings].hudOpacity;
+                [slider addTarget:self
+                           action:@selector(opacityChanged:)
+                 forControlEvents:UIControlEventValueChanged];
+                [button addSubview:slider];
+                self.opacitySlider = slider;
             }
             [_card addSubview:button];
             [_itemButtons addObject:button];
@@ -349,40 +168,29 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 
 - (NSString *)symbolForTitle:(NSString *)title {
     if ([title hasPrefix:@"应用到播放"]) return @"play.circle.fill";
-    if ([title hasPrefix:@"处理旁路"]) return @"arrow.triangle.branch";
-    if ([title hasPrefix:@"参数均衡器"]) return @"slider.horizontal.3";
-    if ([title hasPrefix:@"特斯拉专区"]) return @"car.fill";
-    if ([title hasPrefix:@"iPhone 专区"]) return @"iphone";
-    if ([title hasPrefix:@"最强音效"]) return @"bolt.fill";
-    if ([title hasPrefix:@"一键全关专区"]) return @"power";
-    if ([title hasPrefix:@"下载插件"]) return @"arrow.down.circle.fill";
-    if ([title hasPrefix:@"混响"]) return @"waveform";
-    if ([title hasPrefix:@"延迟"]) return @"clock.arrow.circlepath";
-    if ([title hasPrefix:@"变调"]) return @"tuningfork";
-    if ([title hasPrefix:@"恢复默认设置"]) return @"arrow.counterclockwise";
-    if ([title hasPrefix:@"淡入"]) return @"speaker.wave.2.fill";
-    if ([title hasPrefix:@"淡出"]) return @"speaker.slash.fill";
-    if ([title hasPrefix:@"插入静音"]) return @"waveform.path";
-    if ([title hasPrefix:@"静音"]) return @"speaker.slash.fill";
+    if ([title hasPrefix:@"悬浮动态条"]) return @"waveform.path.ecg";
+    if ([title hasPrefix:@"座舱声场调校"]) return @"car.fill";
+    if ([title hasPrefix:@"高级调音"]) return @"slider.horizontal.3";
+    if ([title hasPrefix:@"电平样式"]) return @"waveform.path.ecg";
+    if ([title hasPrefix:@"电平透明度"]) return @"circle.lefthalf.fill";
+    if ([title hasPrefix:@"恢复默认"]) return @"arrow.counterclockwise";
+    if ([title hasPrefix:@"联系我"]) return @"person.crop.circle.fill";
+    if ([title hasPrefix:@"激活"]) return @"key.fill";
+    if ([title hasPrefix:@"使用教程"]) return @"questionmark.circle.fill";
     return nil;
 }
 
 - (UIColor *)colorForTitle:(NSString *)title {
     if ([title hasPrefix:@"应用到播放"]) return [UIColor systemGreenColor];
-    if ([title hasPrefix:@"处理旁路"]) return [UIColor systemYellowColor];
-    if ([title hasPrefix:@"参数均衡器"]) return [UIColor systemBlueColor];
-    if ([title hasPrefix:@"特斯拉专区"]) return [UIColor systemRedColor];
-    if ([title hasPrefix:@"iPhone 专区"]) return [UIColor systemBlueColor];
-    if ([title hasPrefix:@"最强音效"]) return [UIColor systemOrangeColor];
-    if ([title hasPrefix:@"一键全关专区"]) return [UIColor systemRedColor];
-    if ([title hasPrefix:@"下载插件"]) return [UIColor systemGreenColor];
-    if ([title hasPrefix:@"混响"]) return [UIColor systemTealColor];
-    if ([title hasPrefix:@"延迟"]) return [UIColor systemPurpleColor];
-    if ([title hasPrefix:@"变调"]) return [UIColor systemGreenColor];
-    if ([title hasPrefix:@"恢复默认设置"]) return [UIColor systemGrayColor];
-    if ([title hasPrefix:@"淡入"]) return [UIColor systemBlueColor];
-    if ([title hasPrefix:@"淡出"]) return [UIColor systemGrayColor];
-    if ([title hasPrefix:@"静音"]) return [UIColor systemRedColor];
+    if ([title hasPrefix:@"悬浮动态条"]) return [UIColor systemTealColor];
+    if ([title hasPrefix:@"座舱声场调校"]) return [UIColor systemRedColor];
+    if ([title hasPrefix:@"高级调音"]) return [UIColor systemPurpleColor];
+    if ([title hasPrefix:@"电平样式"]) return [UIColor systemPinkColor];
+    if ([title hasPrefix:@"电平透明度"]) return [UIColor systemGrayColor];
+    if ([title hasPrefix:@"恢复默认"]) return [UIColor systemGrayColor];
+    if ([title hasPrefix:@"联系我"]) return [UIColor systemBlueColor];
+    if ([title hasPrefix:@"激活"]) return [UIColor systemYellowColor];
+    if ([title hasPrefix:@"使用教程"]) return [UIColor systemTealColor];
     return [UIColor colorWithWhite:0.7 alpha:1.0];
 }
 
@@ -400,14 +208,14 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     [super layoutSubviews];
 
     CGFloat headerHeight = 56.0;
-    CGFloat statusHeight = 92.0;
+    CGFloat meterHeight = 34.0;
     CGFloat cancelHeight = 44.0;
     CGFloat cardWidth = MIN(320.0, self.bounds.size.width - 44.0);
     CGFloat maxCardHeight = self.bounds.size.height - 40.0;
-    CGFloat availableItems = maxCardHeight - headerHeight - statusHeight - cancelHeight;
-    CGFloat itemHeight = MIN(44.0, MAX(30.0,
+    CGFloat availableItems = maxCardHeight - headerHeight - meterHeight - cancelHeight;
+    CGFloat itemHeight = MIN(48.0, MAX(38.0,
         availableItems / MAX(1.0, (CGFloat)self.titles.count)));
-    CGFloat cardHeight = headerHeight + statusHeight +
+    CGFloat cardHeight = headerHeight + meterHeight +
                          itemHeight * self.titles.count + cancelHeight;
     self.card.frame = CGRectMake((self.bounds.size.width - cardWidth) / 2.0,
                                  (self.bounds.size.height - cardHeight) / 2.0,
@@ -417,26 +225,265 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     header.frame = CGRectMake(0, 4, cardWidth, 20);
     UIView *versionLabel = [self.card viewWithTag:103];
     versionLabel.frame = CGRectMake(0, 24, cardWidth, 14);
-    self.statusLabel.frame = CGRectMake(14, headerHeight, cardWidth - 28, statusHeight - 16);
-    self.feedbackLabel.frame = CGRectMake(cardWidth - 160, headerHeight + statusHeight - 18,
-                                          146, 14);
+    self.meterView.frame = CGRectMake(10.0, headerHeight,
+                                      cardWidth - 20.0, meterHeight - 6.0);
+    self.feedbackLabel.frame = CGRectMake(cardWidth - 160, headerHeight - 20, 146, 14);
+    UIView *cardClose = [self.card viewWithTag:104];
+    cardClose.frame = CGRectMake(cardWidth - 40.0, 4.0, 32.0, 24.0);
 
     for (NSUInteger i = 0; i < self.itemButtons.count; i++) {
         UIButton *button = self.itemButtons[i];
-        button.frame = CGRectMake(0, headerHeight + statusHeight + itemHeight * i,
+        button.frame = CGRectMake(0, headerHeight + meterHeight + itemHeight * i,
                                   cardWidth, itemHeight);
     }
-    if (self.itemButtons.count > 0 && self.applyValueLabel) {
-        self.applyValueLabel.frame = CGRectMake(0, 0, cardWidth - 16, itemHeight);
+    [self.rowSwitches enumerateKeysAndObjectsUsingBlock:
+        ^(NSNumber *row, UISwitch *toggle, BOOL *stop) {
+            (void)stop;
+            if (row.integerValue < (NSInteger)self.itemButtons.count) {
+                toggle.center = CGPointMake(cardWidth - 37.0, itemHeight * 0.5f);
+            }
+        }];
+    if (self.opacitySlider) {
+        for (NSUInteger i = 0; i < self.titles.count; i++) {
+            if (![self.titles[i] hasPrefix:@"电平透明度"]) {
+                continue;
+            }
+            UIButton *row = self.itemButtons[i];
+            CGFloat sliderX = cardWidth * 0.40f;
+            self.opacitySlider.frame = CGRectMake(sliderX,
+                (itemHeight - 30.0) * 0.5f,
+                cardWidth - sliderX - 16.0, 30.0);
+            row.titleLabel.alpha = 0.9f;
+            break;
+        }
     }
-    self.cancelButton.frame = CGRectMake(0, headerHeight + statusHeight +
+    self.cancelButton.frame = CGRectMake(0, headerHeight + meterHeight +
                                          itemHeight * self.titles.count,
                                          cardWidth, cancelHeight);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
        shouldReceiveTouch:(UITouch *)touch {
+    UIView *contact = [self viewWithTag:900];
+    if (contact && [touch.view isDescendantOfView:contact]) {
+        return NO; // the contact card handles its own taps
+    }
     return ![touch.view isDescendantOfView:self.card];
+}
+
+- (void)showContactCard {
+    if ([self viewWithTag:900]) {
+        return;
+    }
+    UIImage *image = SFContactCardImage();
+    if (!image) {
+        return;
+    }
+    UIView *overlay = [[UIView alloc] initWithFrame:self.bounds];
+    overlay.tag = 900;
+    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                               UIViewAutoresizingFlexibleHeight;
+    UITapGestureRecognizer *tap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(contactOverlayTapped:)];
+    tap.cancelsTouchesInView = NO;
+    [overlay addGestureRecognizer:tap];
+    [self addSubview:overlay];
+
+    CGFloat maxWidth = MIN(self.bounds.size.width - 48.0, 320.0);
+    CGFloat titleHeight = 34.0;
+    CGFloat infoHeight = 92.0;
+    CGFloat imageHeight = maxWidth * image.size.height / MAX(1.0, image.size.width);
+    CGFloat maxImageHeight = self.bounds.size.height - 40.0 - titleHeight - infoHeight;
+    if (imageHeight > maxImageHeight) {
+        imageHeight = MAX(100.0, maxImageHeight);
+    }
+    CGFloat cardWidth = maxWidth;
+    CGFloat cardHeight = titleHeight + imageHeight + infoHeight;
+    UIView *card = [[UIView alloc] initWithFrame:
+        CGRectMake((self.bounds.size.width - cardWidth) * 0.5f,
+                   (self.bounds.size.height - cardHeight) * 0.5f,
+                   cardWidth, cardHeight)];
+    card.tag = 901;
+    card.backgroundColor = [UIColor whiteColor];
+    card.layer.cornerRadius = 14.0;
+    card.layer.masksToBounds = YES;
+    [overlay addSubview:card];
+
+    UIButton *contactClose = [UIButton buttonWithType:UIButtonTypeSystem];
+    contactClose.frame = CGRectMake(cardWidth - 38.0, 4.0, 32.0, 30.0);
+    [contactClose setTitle:@"✕" forState:UIControlStateNormal];
+    [contactClose setTitleColor:[UIColor colorWithWhite:0.45 alpha:1.0]
+                       forState:UIControlStateNormal];
+    contactClose.titleLabel.font =
+        [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+    [contactClose addTarget:self
+                     action:@selector(dismissContactCard)
+           forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:contactClose];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, cardWidth, titleHeight)];
+    title.text = @"联系我 · 微信扫码";
+    title.textColor = [UIColor colorWithWhite:0.15 alpha:1.0];
+    title.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    title.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:title];
+
+    UIImageView *imageView = [[UIImageView alloc] initWithFrame:
+        CGRectMake(0, titleHeight, cardWidth, imageHeight)];
+    imageView.image = image;
+    imageView.contentMode = UIViewContentModeScaleAspectFit;
+    imageView.backgroundColor = [UIColor whiteColor];
+    [card addSubview:imageView];
+
+    CGFloat infoTop = titleHeight + imageHeight;
+    UILabel *deviceLabel = [[UILabel alloc] initWithFrame:
+        CGRectMake(16.0, infoTop + 6.0, cardWidth - 32.0, 16.0)];
+    deviceLabel.text = [NSString stringWithFormat:@"设备码：%@", SFLicenseDeviceCode()];
+    deviceLabel.textColor = [UIColor colorWithWhite:0.25 alpha:1.0];
+    deviceLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.0
+                                                       weight:UIFontWeightMedium];
+    deviceLabel.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:deviceLabel];
+
+    UILabel *stateLabel = [[UILabel alloc] initWithFrame:
+        CGRectMake(16.0, infoTop + 24.0, cardWidth - 32.0, 16.0)];
+    stateLabel.tag = 902;
+    stateLabel.text = [NSString stringWithFormat:@"状态：%@", SFLicenseStatusText()];
+    stateLabel.textColor = [UIColor colorWithWhite:0.45 alpha:1.0];
+    stateLabel.font = [UIFont systemFontOfSize:10.0];
+    stateLabel.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:stateLabel];
+
+    UIButton *activateButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    activateButton.frame = CGRectMake(16.0, infoTop + 46.0, cardWidth - 32.0, 36.0);
+    [activateButton setTitle:@"输入激活码激活" forState:UIControlStateNormal];
+    [activateButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    activateButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    activateButton.backgroundColor = [UIColor systemBlueColor];
+    activateButton.layer.cornerRadius = 8.0;
+    [activateButton addTarget:self
+                       action:@selector(contactActivateTapped)
+             forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:activateButton];
+
+    overlay.alpha = 0.0;
+    card.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    [UIView animateWithDuration:0.16 animations:^{
+        overlay.alpha = 1.0;
+        card.transform = CGAffineTransformIdentity;
+    }];
+}
+
+- (void)dismissContactCard {
+    [[self viewWithTag:900] removeFromSuperview];
+}
+
+- (void)contactOverlayTapped:(UITapGestureRecognizer *)recognizer {
+    UIView *overlay = [self viewWithTag:900];
+    UIView *card = [overlay viewWithTag:901];
+    CGPoint point = [recognizer locationInView:overlay];
+    if (card && CGRectContainsPoint(card.frame, point)) {
+        return; // taps inside the card (e.g. 激活 button) are handled there
+    }
+    [self dismissContactCard];
+}
+
+- (void)contactActivateTapped {
+    [self showActivation];
+}
+
+- (UIViewController *)sfTopViewController {
+    UIWindow *window = UIApplication.sharedApplication.keyWindow;
+    if (!window || window.hidden) {
+        for (UIWindow *candidate in UIApplication.sharedApplication.windows) {
+            if (candidate.isKeyWindow) {
+                window = candidate;
+                break;
+            }
+        }
+    }
+    UIViewController *controller = window.rootViewController;
+    while (controller.presentedViewController) {
+        controller = controller.presentedViewController;
+    }
+    return controller;
+}
+
+- (void)showActivation {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"激活"
+                                            message:[NSString stringWithFormat:
+                @"设备码：%@\n%@\n\n把设备码发给作者换取激活码。",
+                SFLicenseDeviceCode(), SFLicenseStatusText()]
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"激活码（XXXXX-XXXXX）";
+        textField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"激活"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        NSString *code = alert.textFields.firstObject.text ?: @"";
+        NSString *trimmed = [code stringByTrimmingCharactersInSet:
+                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *normalized = [[trimmed uppercaseString]
+            stringByReplacingOccurrencesOfString:@"-" withString:@""];
+        if (SFLicenseActivateWithCode(code)) {
+            UILabel *state = (UILabel *)[strongSelf viewWithTag:902];
+            if (state) {
+                state.text = [NSString stringWithFormat:@"状态：%@",
+                              SFLicenseStatusText()];
+            }
+            [strongSelf showFeedback:@"已激活"];
+            [SFEffectChain applyAllSettings];
+            [strongSelf sfPresentResultTitle:@"激活成功"
+                                     message:@"已激活，感谢支持。"];
+        } else {
+            NSString *reason = normalized.length != 10
+                ? @"激活码应为 10 位，格式如 XXXXX-XXXXX。"
+                : @"激活码与当前设备不匹配，请确认完整复制。";
+            [strongSelf sfPresentResultTitle:@"激活码无效" message:reason];
+        }
+    }]];
+    UIViewController *host = [self sfTopViewController];
+    if (host) {
+        [host presentViewController:alert animated:YES completion:nil];
+    }
+}
+
+- (void)sfPresentResultTitle:(NSString *)title message:(NSString *)message {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        UIViewController *host = [strongSelf sfTopViewController];
+        if (!host) {
+            return;
+        }
+        UIAlertController *alert =
+            [UIAlertController alertControllerWithTitle:title
+                                                message:message
+                                         preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [host presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)backgroundTapped:(__unused UITapGestureRecognizer *)recognizer {
@@ -456,37 +503,30 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
     [SFOverlayManager close];
 }
 
-- (void)updateStatusText:(NSString *)text {
-    self.statusLabel.text = text;
-}
-
 - (void)setApplyOn:(BOOL)on {
-    self.applyValueLabel.text = on ? @"开" : @"关";
+    [self.rowSwitches[@0] setOn:on animated:NO];
 }
 
-- (void)startStatusTimer {
-    [self.statusTimer invalidate];
-    self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
-                                                        target:self
-                                                      selector:@selector(refreshStatus)
-                                                      userInfo:nil
-                                                       repeats:YES];
+- (void)setHudOn:(BOOL)on {
+    [self.rowSwitches[@1] setOn:on animated:NO];
 }
 
-- (void)refreshStatus {
-    if (self.statusProvider) {
-        self.statusLabel.text = self.statusProvider();
+- (void)rowSwitchChanged:(UISwitch *)sender {
+    if (self.onSelect) {
+        self.onSelect((NSUInteger)sender.tag);
     }
 }
 
-- (void)removeFromSuperview {
-    [self.statusTimer invalidate];
-    self.statusTimer = nil;
-    [super removeFromSuperview];
+- (void)setItemTitle:(NSString *)title atIndex:(NSUInteger)index {
+    if (index < self.itemButtons.count) {
+        [self.itemButtons[index] setTitle:title forState:UIControlStateNormal];
+    }
 }
 
-- (void)dealloc {
-    [self.statusTimer invalidate];
+- (void)opacityChanged:(UISlider *)sender {
+    SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+    settings.hudOpacity = MIN(1.0f, MAX(0.2f, sender.value));
+    [settings save];
 }
 
 - (void)showFeedback:(NSString *)text {
@@ -507,142 +547,16 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
 @end
 
 @implementation SFEffectsMenu
-
-+ (void)presentDownloadMenuWithFeedback:(void (^)(NSString *text))feedback {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self presentDownloadMenuWithFeedback:feedback];
-        });
-        return;
-    }
-
-    NSMutableArray *candidates =
-        [NSMutableArray arrayWithArray:[SFDownloadHostTracker candidateHosts]];
-    UIViewController *root = SFKeyWindow().rootViewController;
-    if (root) {
-        id found = SFFindDownloadHostIn(root, [NSMutableSet set]);
-        if (found && ![candidates containsObject:found]) {
-            [candidates addObject:found];
-        }
-    }
-    UIViewController *top = SFTopVisibleController();
-    if (top && ![candidates containsObject:top]) {
-        [candidates addObject:top];
-    }
-    id host = nil;
-    BOOL hasData = NO;
-    for (id candidate in candidates) {
-        if (SFHostHasAwemeData(candidate)) {
-            host = candidate;
-            hasData = YES;
-            break;
-        }
-    }
-    if (!host && candidates.count > 0) {
-        host = candidates.firstObject;
-    }
-    if (!host) {
-        gSFDownloadStatus = @"下载：未找到宿主对象";
-        if (feedback) feedback(gSFDownloadStatus);
-        return;
-    }
-
-    Class menuClass = NSClassFromString(@"APMenu");
-    SEL selector = NSSelectorFromString(@"presentFor:");
-    if (menuClass && [menuClass respondsToSelector:selector]) {
-        id before = SFCurrentPresentedModal();
-        gSFDownloadStatus = @"下载：正在打开…";
-        ((void (*)(id, SEL, id))objc_msgSend)((id)menuClass, selector, host);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            id after = SFCurrentPresentedModal();
-            if (after && after != before) {
-                gSFDownloadStatus = @"下载：已打开";
-                if (feedback) feedback(@"已打开抖音增强菜单");
-            } else if (!hasData) {
-                gSFDownloadStatus = @"下载：宿主无视频数据";
-                if (feedback) feedback(gSFDownloadStatus);
-            } else {
-                gSFDownloadStatus = @"下载：插件无响应";
-                if (feedback) feedback(gSFDownloadStatus);
-            }
-        });
-        return;
-    }
-
-    // APMenu is unavailable; only try the downloader when a real URL is known.
-    Class downloader = NSClassFromString(@"APDownloader");
-    SEL sharedSelector = NSSelectorFromString(@"shared");
-    SEL startSelector = NSSelectorFromString(@"startVideo:desc:");
-    if (downloader && [downloader respondsToSelector:sharedSelector]) {
-        id shared = ((id (*)(id, SEL))objc_msgSend)((id)downloader, sharedSelector);
-        if (shared && [shared respondsToSelector:startSelector]) {
-            NSString *url = SFFindVideoURL(host);
-            if (url.length > 0) {
-                ((void (*)(id, SEL, id, id))objc_msgSend)(shared, startSelector, url, @"");
-                gSFDownloadStatus = @"下载：已调用下载器";
-                if (feedback) feedback(gSFDownloadStatus);
-                return;
-            }
-            gSFDownloadStatus = @"下载：未取到视频地址";
-            if (feedback) feedback(gSFDownloadStatus);
-            return;
-        }
-    }
-    gSFDownloadStatus = @"下载：插件未加载";
-    if (feedback) feedback(gSFDownloadStatus);
-}
-
-+ (NSString *)sectionTitle:(NSString *)name enabled:(BOOL)enabled {
-    return [NSString stringWithFormat:@"%@ · %@", name, enabled ? @"开" : @"关"];
-}
-
-+ (NSString *)bypassTitle:(BOOL)on {
-    return [NSString stringWithFormat:@"处理旁路 · %@", on ? @"开" : @"关"];
-}
-
-+ (NSString *)statusText {
-    SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-    static uint64_t lastFrames = 0;
-    uint64_t frames = __atomic_load_n(&gSFAppliedFrames, __ATOMIC_ACQUIRE);
-    BOOL active = frames > lastFrames;
-    lastFrames = frames;
-
-    NSInteger count = [settings enabledSectionCount];
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSString *state = active ? @"生效" : @"待音频";
-    if (settings.teslaEnabled) {
-        [parts addObject:[NSString stringWithFormat:@"特斯拉=%@", state]];
-    }
-    if (settings.phoneEnabled) {
-        [parts addObject:[NSString stringWithFormat:@"iPhone=%@", state]];
-    }
-    if (settings.maxEnabled) {
-        [parts addObject:[NSString stringWithFormat:@"最强音效=%@", state]];
-    }
-    NSString *sections = count == 0
-        ? @"专区 0/3：未开启"
-        : [NSString stringWithFormat:@"专区 %ld/3 %@", (long)count,
-                                     [parts componentsJoinedByString:@" "]];
-    NSString *downloadLine = gSFDownloadStatus.length > 0
-        ? gSFDownloadStatus
-        : [NSString stringWithFormat:@"下载插件：%@", SFAwemePlusStatusText()];
-    return [NSString stringWithFormat:@"应用到播放：%@\n%@\n%@\n%@\n%@",
-            [SFAudioQueueProcessor realtimeStatusText], sections, downloadLine,
-            [SFDouyinProcessor performanceText],
-            [SFDouyinProcessor diagnosticsText]];
-}
-
 + (void)presentFromViewController:(__unused UIViewController *)viewController
-               bufferEditHandler:(SFBufferEditHandler)bufferEditHandler {
+               bufferEditHandler:(__unused SFBufferEditHandler)bufferEditHandler {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self presentFromViewController:nil bufferEditHandler:bufferEditHandler];
+            [self presentFromViewController:nil bufferEditHandler:nil];
         });
         return;
     }
 
-    SFLog(@"effects menu build v4.28-1130 open");
+    SFLog(@"effects menu build v5.58-1285 open");
     __block SFEffectsMenuView *menu = nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray<void (^)(void)> *actions = [NSMutableArray array];
@@ -656,125 +570,73 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         BOOL on = settings.applyToPlayback;
         [menu setApplyOn:on];
         [menu showFeedback:(on ? @"应用到播放：开" : @"应用到播放：关")];
-        [menu updateStatusText:[self statusText]];
     }];
 
-    SFEffectSettings *bypassSettings = [SFEffectSettings sharedSettings];
-    [titles addObject:[self bypassTitle:bypassSettings.processingBypass]];
+    [titles addObject:@"悬浮动态条"];
     [actions addObject:^{
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        settings.processingBypass = !settings.processingBypass;
+        settings.hudEnabled = !settings.hudEnabled;
         [settings save];
-        [SFEffectChain applyAllSettings];
-        [menu showFeedback:(settings.processingBypass
-                             ? @"处理旁路：开（只接管不处理）"
-                             : @"处理旁路：关")];
-        [menu updateStatusText:[self statusText]];
+        BOOL on = settings.hudEnabled;
+        [menu setHudOn:on];
+        [menu showFeedback:(on ? @"悬浮动态条：开" : @"悬浮动态条：关")];
     }];
 
-    if (bufferEditHandler) {
-        [titles addObject:@"淡入"];
-        [actions addObject:^{
-            bufferEditHandler(SFBufferEditFadeIn);
-            [menu showFeedback:@"已应用：淡入"];
-            [menu updateStatusText:[self statusText]];
-        }];
-        [titles addObject:@"淡出"];
-        [actions addObject:^{
-            bufferEditHandler(SFBufferEditFadeOut);
-            [menu showFeedback:@"已应用：淡出"];
-            [menu updateStatusText:[self statusText]];
-        }];
-    }
-
-    [titles addObject:@"参数均衡器"];
-    [actions addObject:^{
-        [SFEffectPresenter presentEffect:SFEffectTypeEQ fromViewController:nil];
-    }];
-
-    SFEffectSettings *menuSettings = [SFEffectSettings sharedSettings];
-    [titles addObject:[self sectionTitle:@"特斯拉专区" enabled:menuSettings.teslaEnabled]];
+    [titles addObject:@"座舱声场调校"];
     [actions addObject:^{
         [SFEffectPresenter presentTeslaSection];
     }];
-    [titles addObject:[self sectionTitle:@"iPhone 专区" enabled:menuSettings.phoneEnabled]];
+
+    [titles addObject:@"高级调音"];
     [actions addObject:^{
-        [SFEffectPresenter presentPhoneSection];
-    }];
-    [titles addObject:[self sectionTitle:@"最强音效" enabled:menuSettings.maxEnabled]];
-    [actions addObject:^{
-        [SFEffectPresenter presentMaxSection];
-    }];
-    [titles addObject:@"一键全关专区"];
-    [actions addObject:^{
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        [settings disableAllSections];
-        [settings save];
-        [SFEffectChain applyAllSettings];
-        [menu setApplyOn:settings.applyToPlayback];
-        [menu showFeedback:@"已关闭全部专区"];
-        [menu updateStatusText:[self statusText]];
-    }];
-    BOOL downloadReady = NSClassFromString(@"APMenu") != nil;
-    [titles addObject:(downloadReady ? @"下载插件已加载" : @"下载插件未加载")];
-    [actions addObject:^{
-        [SFEffectsMenu presentDownloadMenuWithFeedback:^(NSString *text) {
-            [menu showFeedback:text];
-            [menu updateStatusText:[self statusText]];
-        }];
+        [SFEffectPresenter presentAdvancedSection];
     }];
 
-    if (bufferEditHandler) {
-        [titles addObject:@"静音"];
-        [actions addObject:^{
-            bufferEditHandler(SFBufferEditMute);
-            [menu showFeedback:@"已应用：静音"];
-            [menu updateStatusText:[self statusText]];
-        }];
-    }
-
-    [titles addObject:@"混响"];
-    [actions addObject:^{
-        [SFEffectPresenter presentEffect:SFEffectTypeReverb fromViewController:nil];
-    }];
-    [titles addObject:@"延迟"];
-    [actions addObject:^{
-        [SFEffectPresenter presentEffect:SFEffectTypeDelay fromViewController:nil];
-    }];
-    [titles addObject:@"变调"];
-    [actions addObject:^{
-        [SFEffectPresenter presentEffect:SFEffectTypePitch fromViewController:nil];
-    }];
-
-    if (bufferEditHandler) {
-        [titles addObject:@"插入静音"];
-        [actions addObject:^{
-            bufferEditHandler(SFBufferEditInsertSilence);
-            [menu showFeedback:@"已应用：插入静音"];
-            [menu updateStatusText:[self statusText]];
-        }];
-    }
-
-    [titles addObject:@"恢复默认设置"];
+    [titles addObject:@"恢复默认"];
     [actions addObject:^{
         SFEffectSettings *settings = [SFEffectSettings sharedSettings];
         [settings resetToDefaults];
         [SFEffectChain applyAllSettings];
         [menu setApplyOn:NO];
-        [menu showFeedback:@"已恢复默认设置"];
-        [menu updateStatusText:[self statusText]];
+        [menu showFeedback:@"已恢复默认"];
     }];
 
-    menu = [[SFEffectsMenuView alloc] initWithTitles:titles version:@"v4.28-1130"];
+    [titles addObject:@"联系我"];
+    [actions addObject:^{
+        [menu showContactCard];
+    }];
+
+    [titles addObject:@"使用教程"];
+    [actions addObject:^{
+        SFShowTutorial();
+    }];
+
+    NSUInteger meterIndex = titles.count;
+    NSInteger meterStyle = [SFEffectSettings sharedSettings].meterStyle;
+    [titles addObject:[NSString stringWithFormat:@"电平样式 · %@",
+                       SFMeterStyleName(meterStyle)]];
+    [actions addObject:^{
+        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+        NSInteger current = settings.meterStyle;
+        NSInteger next = (current == 1) ? 2 : (current == 2 ? 9 : 1);
+        settings.meterStyle = next;
+        [settings save];
+        NSString *name = SFMeterStyleName(next);
+        [menu setItemTitle:[NSString stringWithFormat:@"电平样式 · %@", name]
+                   atIndex:meterIndex];
+        [menu showFeedback:[NSString stringWithFormat:@"电平样式：%@", name]];
+    }];
+
+    [titles addObject:@"电平透明度"];
+    [actions addObject:^{
+        // The inline slider handles this row; tapping the label does nothing.
+    }];
+
+    menu = [[SFEffectsMenuView alloc] initWithTitles:titles version:@"v5.58-1285"];
     SFVisibleEffectsMenu = menu;
     [menu setApplyOn:[SFEffectSettings sharedSettings].applyToPlayback];
-    menu.statusProvider = ^NSString *{
-        return [SFEffectsMenu statusText];
-    };
-    [menu updateStatusText:[self statusText]];
-    [menu startStatusTimer];
-    SFLog(@"effects menu item count=%lu first=%@ all=%@", (unsigned long)titles.count,
-          titles.firstObject, titles);
+    [menu setHudOn:[SFEffectSettings sharedSettings].hudEnabled];
+    SFLog(@"effects menu item count=%lu all=%@", (unsigned long)titles.count, titles);
     menu.onSelect = ^(NSUInteger index) {
         if (index < actions.count) {
             actions[index]();
@@ -783,7 +645,6 @@ static __weak SFEffectsMenuView *SFVisibleEffectsMenu;
         }
     };
     [SFOverlayManager showContentView:menu];
-    SFLog(@"effects menu attached titles=%@ status=%@", titles, [self statusText]);
 }
 
 + (void)toggleWithBufferEditHandler:(SFBufferEditHandler)bufferEditHandler {

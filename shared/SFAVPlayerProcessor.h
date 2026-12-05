@@ -20,12 +20,6 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)kickEnsureForPlayer:(nullable AVPlayer *)player;
 + (void)kickEnsureForPlayer:(nullable AVPlayer *)player attempts:(NSInteger)attempts;
 
-// nil if no AVPlayer tap has been captured.
-+ (nullable NSString *)statusText;
-// Explains why nothing was captured (nil when AVPlayer was never involved).
-+ (nullable NSString *)noStateDiagnostic;
-+ (BOOL)isAVPlayerInvolved;
-
 @end
 
 NS_ASSUME_NONNULL_END

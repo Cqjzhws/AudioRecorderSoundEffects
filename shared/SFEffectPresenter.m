@@ -5,44 +5,24 @@
 
 #import "SFEffectPresenter.h"
 #import "SFEffectPanel.h"
-#import "SFEQPanel.h"
-#import "SFPitchPanel.h"
-#import "SFReverbPanel.h"
-#import "SFDelayPanel.h"
 #import "SFTeslaPanel.h"
-#import "SFPhonePanel.h"
-#import "SFMaxPanel.h"
+#import "SFAdvancedPanel.h"
+#import "SFEffectsMenu.h"
 #import "SFEffectChain.h"
 #import "SFOverlayManager.h"
 #import "SFLog.h"
 
-@implementation SFEffectPresenter
-
-+ (void)presentEffect:(SFEffectType)type
-   fromViewController:(__unused UIViewController *)viewController {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self presentEffect:type fromViewController:nil];
-        });
-        return;
-    }
-
-    SFLog(@"present panel type=%ld", (long)type);
-
-    SFEffectPanel *panel = [self panelForType:type];
-    if (!panel) {
-        return;
-    }
-    panel.onApply = ^{
-        // Keep the current enable state: "应用" must not force a disabled
-        // effect back on.
-        SFEffectSettings *settings = [SFEffectSettings sharedSettings];
-        [settings save];
-        [SFEffectChain applyAllSettings];
-        [SFOverlayManager close];
-    };
-    [self showPanel:panel];
+// Closing a sub-panel should return to the main menu instead of leaving the
+// plugin entirely.  The overlay close animation takes 0.14 s, so wait a bit
+// before re-presenting.
+static void SFReturnToMainMenu(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [SFEffectsMenu presentFromViewController:nil bufferEditHandler:nil];
+    });
 }
+
+@implementation SFEffectPresenter
 
 + (void)presentTeslaSection {
     if (![NSThread isMainThread]) {
@@ -54,24 +34,14 @@
     [self showPanel:[[SFTeslaPanel alloc] init]];
 }
 
-+ (void)presentPhoneSection {
++ (void)presentAdvancedSection {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self presentPhoneSection];
+            [self presentAdvancedSection];
         });
         return;
     }
-    [self showPanel:[[SFPhonePanel alloc] init]];
-}
-
-+ (void)presentMaxSection {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self presentMaxSection];
-        });
-        return;
-    }
-    [self showPanel:[[SFMaxPanel alloc] init]];
+    [self showPanel:[[SFAdvancedPanel alloc] init]];
 }
 
 + (void)showPanel:(SFEffectPanel *)panel {
@@ -100,9 +70,11 @@
 
     panel.onCancel = ^{
         [SFOverlayManager close];
+        SFReturnToMainMenu();
     };
     panel.onDismiss = ^{
         [SFOverlayManager close];
+        SFReturnToMainMenu();
     };
     if (!panel.onApply) {
         panel.onApply = ^{
@@ -110,6 +82,7 @@
             [settings save];
             [SFEffectChain applyAllSettings];
             [SFOverlayManager close];
+            SFReturnToMainMenu();
         };
     }
 
@@ -121,16 +94,6 @@
     [UIView animateWithDuration:0.16 animations:^{
         panel.transform = CGAffineTransformIdentity;
     }];
-}
-
-+ (SFEffectPanel *)panelForType:(SFEffectType)type {
-    switch (type) {
-        case SFEffectTypeEQ: return [[SFEQPanel alloc] init];
-        case SFEffectTypePitch: return [[SFPitchPanel alloc] init];
-        case SFEffectTypeReverb: return [[SFReverbPanel alloc] init];
-        case SFEffectTypeDelay: return [[SFDelayPanel alloc] init];
-    }
-    return nil;
 }
 
 @end

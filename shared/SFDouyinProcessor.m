@@ -16,7 +16,6 @@
 #import <mach/mach_time.h>
 #import "SFEffectSettings.h"
 #import "SFAudioUnitProcessor.h"
-#import "SFMaxDSP.h"
 #import "SFLog.h"
 
 #define SFD_MAX_CHANNELS 8
@@ -25,6 +24,12 @@
 #define SFD_COMB 4
 #define SFD_ALLPASS 2
 #define SFD_SAMPLE_RATE 44100.0f
+
+// Tesla section: 32 Hz - 16 kHz, the same 10 bands as the iOS system EQ.
+static const float kSFDTeslaBandFrequencies[SF_TESLA_BAND_COUNT] = {
+    32.0f, 64.0f, 125.0f, 250.0f, 500.0f,
+    1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
+};
 
 typedef struct {
     float b0, b1, b2, a1, a2;
@@ -35,26 +40,70 @@ typedef struct {
 } SFDBiquadState;
 
 typedef struct {
-    int eqEnabled;
-    int eqBandsActive; // at least one band has a non-zero gain
-    int eqGainActive;  // global EQ gain differs from unity
-    SFDBiquad eq[SFD_EQ_BANDS];
-    float eqGain;
-    int delayEnabled;
-    float delayTime, delayWet, delayFeedback, delayLPAlpha;
+    int teslaEnabled;
+    int teslaBandsActive;
+    SFDBiquad teslaEq[10];
+    float teslaEqQ[10];
+    float teslaEqFreq[10];
+    int teslaEqType[10];
+    // Band gains are kept so the coefficients can be rebuilt for whatever
+    // sample rate the host actually runs (44.1k vs 48k changes every centre
+    // frequency if the biquads are baked at a fixed rate).
+    float teslaEqGain[10];
+    float preGain;
+    int preGainActive;
     int reverbEnabled;
     float reverbWet, reverbGain;
+    float reverbPreDelayMs;
+    float reverbDamping;
+    float reverbDiffusion;
+    float reverbWidth;
     float combFeedback[SFD_MAX_CHANNELS][SFD_COMB];
     float balanceL, balanceR;
     int spatialEnabled;
     float spatialWidth, spatialCross, spatialHaasMs;
-    int maxEnabled;
-    SFMaxDSPParams maxParams;
-    int maxLimiter;
+
+    // Tesla preset engine modules.
+    int tbEnabled;
+    float tbEarly, tbVirtualBass, tbHRTF;
+    float tbCompRatio;
+    float tbCompThreshold;
+    float tbCompAttackMs;
+    float tbCompReleaseMs;
+    float tbCompMakeup;
+    float tbCompKneeDb;
+    float tbLimiterCeiling;
+    int tbLimiterHard;
+
+    // P1 dynamic processing.
+    float gateThreshold;
+    float gateAttackMs;
+    float gateReleaseMs;
+    int deEsserActive;
+    float deEsserAmount;
+    int loudnessActive;
+    float loudnessTargetLufs;
+    int mbActive;
+    float mbLowTh, mbLowRatio;
+    float mbMidTh, mbMidRatio;
+    float mbHighTh, mbHighRatio;
+
+    // Phase / alignment.
+    int phaseInvertL, phaseInvertR;
+    float delayLMs, delayRMs;
+    float msBalance;
+
     int anyEffect;
+    // Diagnostic: 1 = EQ + limiter only, 2 = limiter only (no EQ/pre-gain).
+    int minimalMode;
+    // Diagnostic capture: dump input / output blocks to /tmp for offline
+    // analysis (turned on from the menu, capped to a few seconds).
+    int capture;
+    // Which diagnostic mode produced this capture (2 minimal, 3 limiter-only,
+    // 4 full).  Used to keep one file pair per mode so they can be compared.
+    int captureTag;
     // Immutable snapshot flags, written once on the main thread.
     int enabled;
-    int bypass;
 } SFDParams;
 
 typedef struct {
@@ -69,6 +118,8 @@ typedef struct {
     volatile int reason;
     volatile int pathSkips;
     volatile int stateResets;
+    volatile int stallStrikes;
+    volatile uint64_t stallFirstNs;
 
     float lastPeak;
     float limiterGain;
@@ -84,12 +135,11 @@ typedef struct {
     volatile int formatDirty;
     volatile int runtimeInitialized;
 
-    // Latest detected buffer shape, published for the status line only.
+    // Latest detected buffer shape.
     volatile int detectedKind;
     volatile int detectedChannels;
     volatile int detectedFrames;
     volatile int detectedPlanar;
-    volatile int bypass;
 
     // Sliding RMS + automatic gain, a long-term guard against a signal that
     // keeps creeping up (hidden feedback somewhere upstream).
@@ -137,23 +187,55 @@ typedef struct {
     const void *snapshotSeen;
     uint32_t snapshotKey;
     float switchFade;
+    // New-stream fade-in: ramps the processed signal up from silence so the
+    // first block of a new video / live room is never passed through dry at
+    // full loudness.
+    float streamFade;
+    // Set when the DSP memory has to be cleared mid-stream. The reset is
+    // performed after a short fade-out so clearing filters / reverb buffers
+    // cannot produce an audible pop.
+    int softResetPending;
+    // Last sample emitted per channel: every block starts by blending from it,
+    // which removes the waveform step ("嗤") at a video switch.
+    float lastOut[SFD_MAX_CHANNELS];
+    // Set at a hand-off only: blend that one block from the previous sample.
+    int handoffBlend;
+    // Hand-off level ramp: when a loud stream (图文 BGM) takes over from an
+    // audible stream, the waveform blend keeps the seam continuous but the
+    // loudness still jumps from the old stream's level to the new stream's
+    // full amplitude within one block — that loudness step is the remaining
+    // 图文 "瞬间爆音". The new stream starts at the old stream's level and
+    // ramps to full over ~60 ms.
+    float handoffGain;
+    float handoffGainStep;
+    int handoffRampFrames;
+    // RMS of the last emitted block, used to size the hand-off level ramp.
+    float prevOutRms;
+    // Onset tracking: an image/text post (图文) or any clip that starts with a
+    // full-scale transient after silence has to be ramped in, otherwise the
+    // very first sample is heard as a burst.
+    float prevInRms;
+    float quietFrames;
 
     // Per-effect long-term stability: wet is capped and can be trimmed further
     // when an effect's output/input energy keeps growing.
     float reverbWetScale;
-    float delayWetScale;
-    float maxWetScale;
     float reverbInRms, reverbOutRms, reverbExcess;
-    float delayInRms, delayOutRms, delayExcess;
-    float maxInRms, maxOutRms, maxExcess;
-    int reverbGuardFired, delayGuardFired, maxGuardFired;
+    int reverbGuardFired;
     volatile int effectGuardEvents;
     volatile int effectGuardReason;
     float silenceFrames;
 
-    SFDBiquadState eqState[SFD_MAX_CHANNELS][SFD_EQ_BANDS];
-    float exciterLP[SFD_MAX_CHANNELS];
-    SFMaxDSPState maxState;
+    SFDBiquadState teslaEqState[SFD_MAX_CHANNELS][10];
+    float tbVbLow[SFD_MAX_CHANNELS];
+    float tbVbDcX[SFD_MAX_CHANNELS];
+    float tbVbDcY[SFD_MAX_CHANNELS];
+    float tbHrtfLp[SFD_MAX_CHANNELS];
+    float tbCompEnv[SFD_MAX_CHANNELS];
+    float tbCompGain[SFD_MAX_CHANNELS];
+    float tbHrtfHist[SFD_MAX_CHANNELS][8];
+    float tbHrtfDelay[SFD_MAX_CHANNELS][16];
+    int tbHrtfPos;
 
     // Deinterleave / convert scratch for non-float32 buffers.  Preallocated so
     // the realtime callback never touches the allocator.
@@ -164,10 +246,10 @@ typedef struct {
     UInt32 spatialCapacity;
     UInt32 spatialIndex;
 
-    float *delayBuffer[SFD_MAX_CHANNELS];
-    UInt32 delayCapacity;
-    UInt32 delayWrite;
-    float delayLP[SFD_MAX_CHANNELS];
+    // Early-reflection taps for the Tesla presets.
+    float *tbErBuffer[SFD_MAX_CHANNELS];
+    UInt32 tbErCapacity;
+    UInt32 tbErIndex;
 
     float *combBuffer[SFD_MAX_CHANNELS][SFD_COMB];
     UInt32 combLength[SFD_MAX_CHANNELS][SFD_COMB];
@@ -177,11 +259,42 @@ typedef struct {
     float *allpassBuffer[SFD_MAX_CHANNELS][SFD_ALLPASS];
     UInt32 allpassLength[SFD_MAX_CHANNELS][SFD_ALLPASS];
     UInt32 allpassIndex[SFD_MAX_CHANNELS][SFD_ALLPASS];
+
+    // Wet pre-delay (up to 80 ms, shared write index across channels).
+    float *reverbPreBuffer[SFD_MAX_CHANNELS];
+    UInt32 reverbPreCapacity;
+    UInt32 reverbPreIndex;
+
+    // P1 dynamic processing state.
+    float deEsserLp[SFD_MAX_CHANNELS];
+    float deEsserEnv;
+    float deEsserGain;
+    float loudGain;
+    float mbLpState[SFD_MAX_CHANNELS][4];
+    float mbHpState[SFD_MAX_CHANNELS][4];
+    float mbEnv[SFD_MAX_CHANNELS][3];
+    float mbGain[SFD_MAX_CHANNELS][3];
+
+    // Channel alignment delay (up to 5 ms).
+    float *alignBuffer[SFD_MAX_CHANNELS];
+    UInt32 alignCapacity;
+    UInt32 alignIndex;
+
 } SFDState;
 
 static SFDState *gSFDState;
 volatile uint64_t gSFAppliedFrames;
 volatile int gSFDDuplicateSkips;
+
+// Settings publish request: any realtime path can set this without ObjC or
+// locks; the main-thread pump consumes it.
+static volatile int gSFDApplyRequest;
+void SFDRequestSettingsApply(void) {
+    __atomic_store_n(&gSFDApplyRequest, 1, __ATOMIC_RELEASE);
+}
+BOOL SFDConsumeSettingsApplyRequest(void) {
+    return __atomic_exchange_n(&gSFDApplyRequest, 0, __ATOMIC_ACQ_REL) != 0;
+}
 static volatile int gSFDHasClasses;
 static volatile int gSFDHooksInstalled;
 
@@ -208,11 +321,27 @@ typedef struct {
     const void *lastWritePtr;
     uint64_t lastWriteSig;
     uint64_t lastWriteNs;
+    uint64_t lastSignalNs; // last callback that actually carried audio
     int readOnly;
+    // Dry passthrough fade (v5.66): counts this owner's consecutive audible
+    // blocks that were skipped (non-owner).  Only ever written from this
+    // owner's own callback thread, so no cross-thread races.
+    int dryBlocks;
+    uint64_t lastDryNs;
+    // Last sample (per channel) of the most recent attenuated dry block —
+    // used as the blend source when this stream later becomes owner, so the
+    // processed output continues exactly where the dry passthrough left off.
+    float lastDrySample[SFD_MAX_CHANNELS];
 } SFDOwnerStat;
 static SFDOwnerStat gSFDOwners[SFD_MAX_OWNERS];
 static volatile const void *gSFDActiveOwner;
+// The owner that was active immediately before the current one; used to tell
+// the losing stream of a steal (fade its dry blocks OUT) from the entering
+// stream (fade its dry blocks IN).
+static volatile const void *gSFDPrevActiveOwner;
 static volatile int gSFDOwnerChanges;
+static volatile int gSFDOwnerSkips;
+static volatile int gSFDSkippedAudible;
 static volatile int gSFDPendingReset;
 
 static IMP gVEAudioUnitSetUnitOrig;
@@ -291,6 +420,101 @@ static inline double SFDTicksToSeconds(uint64_t ticks) {
            (double)gSFDTimebase.denom / 1000000000.0;
 }
 
+// UI level meter: audio thread stores RMS + timestamp atomically, the panel
+// polls at ~25 Hz. No locks, no allocation, no ObjC in the publish path.
+static volatile float gSFMeterInRms;
+static volatile float gSFMeterOutRms;
+static volatile uint64_t gSFMeterNs;
+
+void SFMeterPublish(float inRms, float outRms) {
+    if (!isfinite(inRms)) inRms = 0.0f;
+    if (!isfinite(outRms)) outRms = 0.0f;
+    __atomic_store((float *)&gSFMeterInRms, &inRms, __ATOMIC_RELAXED);
+    __atomic_store((float *)&gSFMeterOutRms, &outRms, __ATOMIC_RELAXED);
+    uint64_t now = SFDNowNs();
+    __atomic_store(&gSFMeterNs, &now, __ATOMIC_RELEASE);
+}
+
+BOOL SFMeterRead(float *inRms, float *outRms) {
+    uint64_t ns = 0;
+    __atomic_load(&gSFMeterNs, &ns, __ATOMIC_ACQUIRE);
+    uint64_t now = SFDNowNs();
+    if (ns == 0 || now - ns > 450000000ull) {
+        if (inRms) *inRms = 0.0f;
+        if (outRms) *outRms = 0.0f;
+        return NO;
+    }
+    float in = 0.0f;
+    float out = 0.0f;
+    __atomic_load((float *)&gSFMeterInRms, &in, __ATOMIC_RELAXED);
+    __atomic_load((float *)&gSFMeterOutRms, &out, __ATOMIC_RELAXED);
+    if (inRms) *inRms = in;
+    if (outRms) *outRms = out;
+    return YES;
+}
+
+// Self-check telemetry (audio thread writes atomics only).
+static volatile uint64_t gSFDLastCallbackNs;
+static volatile uint64_t gSFDTotalBlocks;
+static volatile uint64_t gSFDProcessedBlocks;
+static volatile float gSFDInPeak;
+static volatile float gSFDOutPeak;
+static volatile int gSFDSnapshotValid;
+static volatile int gSFDSelfHealLevel;
+static volatile uint64_t gSFDLastRepairNs;
+
+BOOL SFDReadTelemetry(SFDTelemetry *out) {
+    if (!out) return NO;
+    __atomic_load((uint64_t *)&gSFDLastCallbackNs, &out->lastCallbackNs, __ATOMIC_ACQUIRE);
+    __atomic_load((uint64_t *)&gSFDTotalBlocks, &out->totalBlocks, __ATOMIC_RELAXED);
+    __atomic_load((uint64_t *)&gSFDProcessedBlocks, &out->processedBlocks, __ATOMIC_RELAXED);
+    __atomic_load((float *)&gSFDInPeak, &out->inPeak, __ATOMIC_RELAXED);
+    __atomic_load((float *)&gSFDOutPeak, &out->outPeak, __ATOMIC_RELAXED);
+    out->snapshotValid = __atomic_load_n(&gSFDSnapshotValid, __ATOMIC_RELAXED);
+    SFDState *state = gSFDState;
+    if (state) {
+        out->pathId = __atomic_load_n(&state->path, __ATOMIC_RELAXED);
+        out->realtimeOn = __atomic_load_n(&state->realtimeOn, __ATOMIC_RELAXED);
+        out->permanent = __atomic_load_n(&state->permanent, __ATOMIC_RELAXED);
+        out->reason = __atomic_load_n(&state->reason, __ATOMIC_RELAXED);
+        out->formatBad = __atomic_load_n(&state->formatBad, __ATOMIC_RELAXED);
+        out->pathSkips = __atomic_load_n(&state->pathSkips, __ATOMIC_RELAXED);
+        out->stateResets = __atomic_load_n(&state->stateResets, __ATOMIC_RELAXED);
+    }
+    out->ownerSkips = __atomic_load_n(&gSFDOwnerSkips, __ATOMIC_RELAXED);
+    out->skippedAudible = __atomic_load_n(&gSFDSkippedAudible, __ATOMIC_RELAXED);
+    out->ownerChanges = __atomic_load_n(&gSFDOwnerChanges, __ATOMIC_RELAXED);
+    return YES;
+}
+
+void SFDSelfHealRequest(int level) {
+    if (level < 2) level = 2;
+    if (level > 3) level = 3;
+    __atomic_store_n(&gSFDSelfHealLevel, level, __ATOMIC_RELEASE);
+}
+
+void SFDMarkRepair(void) {
+    uint64_t now = SFDNowNs();
+    __atomic_store(&gSFDLastRepairNs, &now, __ATOMIC_RELEASE);
+}
+
+BOOL SFDMeterRepairActive(void) {
+    uint64_t ns = 0;
+    __atomic_load(&gSFDLastRepairNs, &ns, __ATOMIC_RELAXED);
+    return ns != 0 && SFDNowNs() - ns < 3000000000ull;
+}
+
+static float SFDMeasurePeak(float **data, UInt32 frames, UInt32 channels, int planar) {
+    float peak = 0.0f;
+    for (UInt32 c = 0; c < channels; c++) {
+        for (UInt32 i = 0; i < frames; i++) {
+            float v = fabsf(planar ? data[c][i] : data[0][i * channels + c]);
+            if (v > peak) peak = v;
+        }
+    }
+    return peak;
+}
+
 #pragma mark - Snapshot (main thread publishes, realtime only reads)
 
 static void SFDFlushRetiredSnapshots(void) {
@@ -358,10 +582,15 @@ static SFDOwnerStat *SFDOwnerSlot(const void *owner, BOOL create) {
     }
     gSFDOwners[freeIndex].lastNs = 0;
     gSFDOwners[freeIndex].intervalNs = 0;
+    gSFDOwners[freeIndex].lastSignalNs = 0;
     return &gSFDOwners[freeIndex];
 }
 
-static BOOL SFDOwnerShouldProcess(const void *owner) {
+// `signalPeak` is the peak of the current callback's input.  A feed app keeps
+// several units alive; the previous owner can keep ticking with silence while
+// the new video's unit is the one actually playing.  Prefer the owner that is
+// really carrying audio so the shared DSP state follows the audible stream.
+static BOOL SFDOwnerShouldProcess(const void *owner, float signalPeak) {
     if (!owner) return YES;
     uint64_t now = SFDNowNs();
     SFDOwnerStat *mine = SFDOwnerSlot(owner, YES);
@@ -372,6 +601,9 @@ static BOOL SFDOwnerShouldProcess(const void *owner) {
                                             : delta;
     }
     mine->lastNs = now;
+    if (signalPeak > 1e-4f) {
+        mine->lastSignalNs = now;
+    }
 
     const void *active = (const void *)__atomic_load_n(&gSFDActiveOwner,
                                                        __ATOMIC_ACQUIRE);
@@ -380,19 +612,40 @@ static BOOL SFDOwnerShouldProcess(const void *owner) {
             __atomic_store_n(&gSFDActiveOwner, owner, __ATOMIC_RELEASE);
             __atomic_store_n(&gSFDPendingReset, 1, __ATOMIC_RELEASE);
             __atomic_add_fetch(&gSFDOwnerChanges, 1, __ATOMIC_RELAXED);
+            SFDRequestSettingsApply();
+            mine->dryBlocks = 0;
         }
         return YES;
     }
+    // ROLLBACK (v5.65): restore the proven v5.60-1287 arbitration.  The later
+    // experiments ("any audible stream steals" + steal lock) made things
+    // dramatically worse: with two units ticking in parallel, every steal
+    // re-armed the hand-off ramp (gain dropped to r and re-ramped) — heard as
+    // frequent speaker pops, even on pause/play.  This rule is the last
+    // on-device verified stable baseline.
     SFDOwnerStat *activeSlot = SFDOwnerSlot(active, NO);
-    BOOL stale = !activeSlot || now - activeSlot->lastNs > 200000000ull;
+    // The old unit often keeps ticking with silence for a while after a video
+    // switch. Waiting 200/400 ms leaves the new video playing *unprocessed* for
+    // that long, which is heard as a loud burst. React within a few blocks.
+    BOOL stale = !activeSlot || now - activeSlot->lastNs > 60000000ull;
     BOOL faster = activeSlot && mine->intervalNs && activeSlot->intervalNs &&
                   mine->intervalNs * 2 < activeSlot->intervalNs;
-    if (stale || faster) {
+    BOOL mineAudible = mine->lastSignalNs &&
+                       now - mine->lastSignalNs < 80000000ull;
+    BOOL activeAudible = activeSlot && activeSlot->lastSignalNs &&
+                         now - activeSlot->lastSignalNs < 80000000ull;
+    BOOL steal = stale || (mineAudible && !activeAudible) ||
+                 (mineAudible && faster);
+    if (steal) {
+        __atomic_store_n(&gSFDPrevActiveOwner, active, __ATOMIC_RELEASE);
         __atomic_store_n(&gSFDActiveOwner, owner, __ATOMIC_RELEASE);
         __atomic_store_n(&gSFDPendingReset, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&gSFDOwnerChanges, 1, __ATOMIC_RELAXED);
+        SFDRequestSettingsApply();
+        mine->dryBlocks = 0;
         return YES;
     }
+    __atomic_add_fetch(&gSFDOwnerSkips, 1, __ATOMIC_RELAXED);
     return NO;
 }
 
@@ -415,24 +668,31 @@ static void SFDEndGrayIfDue(SFDState *state) {
 
 static void SFDResetRuntimeState(SFDState *state) {
     if (!state) return;
+    // A new owner / format may be perfectly fine: allow the effect to retry
+    // instead of staying disabled for the rest of the session.
+    __atomic_store_n(&state->permanent, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&state->stallStrikes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&state->stallFirstNs, 0, __ATOMIC_RELAXED);
     BOOL firstTime = __atomic_load_n(&state->runtimeInitialized, __ATOMIC_ACQUIRE) == 0;
-    memset(state->eqState, 0, sizeof(state->eqState));
-    memset(state->exciterLP, 0, sizeof(state->exciterLP));
-    memset(state->delayLP, 0, sizeof(state->delayLP));
+    memset(state->teslaEqState, 0, sizeof(state->teslaEqState));
+    memset(state->tbVbLow, 0, sizeof(state->tbVbLow));
+    memset(state->tbVbDcX, 0, sizeof(state->tbVbDcX));
+    memset(state->tbVbDcY, 0, sizeof(state->tbVbDcY));
+    memset(state->tbHrtfLp, 0, sizeof(state->tbHrtfLp));
+    memset(state->tbCompEnv, 0, sizeof(state->tbCompEnv));
+    for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
+        state->tbCompGain[c] = 1.0f;
+    }
+    memset(state->tbHrtfHist, 0, sizeof(state->tbHrtfHist));
+    memset(state->tbHrtfDelay, 0, sizeof(state->tbHrtfDelay));
+    state->tbHrtfPos = 0;
     memset(state->combLP, 0, sizeof(state->combLP));
     memset(state->combIndex, 0, sizeof(state->combIndex));
     memset(state->allpassIndex, 0, sizeof(state->allpassIndex));
-    state->delayWrite = 0;
     memset(state->dcX1, 0, sizeof(state->dcX1));
     memset(state->dcY1, 0, sizeof(state->dcY1));
-    memset(&state->maxState, 0, sizeof(state->maxState));
-    SFMaxResetState(&state->maxState);
     if (!firstTime) {
         for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
-            if (state->delayBuffer[c] && state->delayCapacity) {
-                memset(state->delayBuffer[c], 0,
-                       state->delayCapacity * sizeof(float));
-            }
             for (int k = 0; k < SFD_COMB; k++) {
                 if (state->combBuffer[c][k] && state->combLength[c][k]) {
                     memset(state->combBuffer[c][k], 0,
@@ -449,9 +709,14 @@ static void SFDResetRuntimeState(SFDState *state) {
                 memset(state->spatialBuffer[c], 0,
                        state->spatialCapacity * sizeof(float));
             }
+            if (state->tbErBuffer[c] && state->tbErCapacity) {
+                memset(state->tbErBuffer[c], 0,
+                       state->tbErCapacity * sizeof(float));
+            }
         }
     }
     state->spatialIndex = 0;
+    state->tbErIndex = 0;
     state->lastPeak = 0.0f;
     state->limiterGain = 1.0f;
     state->autoGain = 1.0f;
@@ -460,53 +725,44 @@ static void SFDResetRuntimeState(SFDState *state) {
     state->autoExcessFrames = 0.0f;
     state->gateGain = 1.0f;
     state->reverbWetScale = 1.0f;
-    state->delayWetScale = 1.0f;
-    state->maxWetScale = 1.0f;
     state->reverbInRms = 0.0f;
     state->reverbOutRms = 0.0f;
     state->reverbExcess = 0.0f;
-    state->delayInRms = 0.0f;
-    state->delayOutRms = 0.0f;
-    state->delayExcess = 0.0f;
-    state->maxInRms = 0.0f;
-    state->maxOutRms = 0.0f;
-    state->maxExcess = 0.0f;
     state->reverbGuardFired = 0;
-    state->delayGuardFired = 0;
-    state->maxGuardFired = 0;
     state->silenceFrames = 0.0f;
     state->lastOwner = NULL;
     state->lastRenderKey = 0;
     state->lastBufferNs = 0;
     state->snapshotSeen = NULL;
-    state->switchFade = 1.0f;
+    state->switchFade = 0.0f; // always fade the (new) stream in after a reset
+    state->streamFade = 0.0f;
+    state->softResetPending = 0;
+    memset(state->lastOut, 0, sizeof(state->lastOut));
+    state->handoffBlend = 0;
+    state->handoffGain = 1.0f;
+    state->handoffGainStep = 0.0f;
+    state->handoffRampFrames = 0;
+    state->prevOutRms = 0.0f;
+    state->prevInRms = 0.0f;
+    state->quietFrames = 0.0f;
     __atomic_store_n(&state->runtimeInitialized, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&state->stateResets, 1, __ATOMIC_RELAXED);
 }
 
 static BOOL SFDStateHealthy(SFDState *state) {
     for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
-        if (!isfinite(state->delayLP[c]) || fabsf(state->delayLP[c]) > 8.0f) return NO;
-        if (!isfinite(state->exciterLP[c]) || fabsf(state->exciterLP[c]) > 8.0f) return NO;
         if (!isfinite(state->dcX1[c]) || fabsf(state->dcX1[c]) > 8.0f) return NO;
         if (!isfinite(state->dcY1[c]) || fabsf(state->dcY1[c]) > 8.0f) return NO;
-        for (int b = 0; b < SFD_EQ_BANDS; b++) {
-            SFDBiquadState *bq = &state->eqState[c][b];
-            if (!isfinite(bq->x1) || !isfinite(bq->x2) ||
-                !isfinite(bq->y1) || !isfinite(bq->y2)) return NO;
-            if (fabsf(bq->x1) > 8.0f || fabsf(bq->x2) > 8.0f ||
-                fabsf(bq->y1) > 8.0f || fabsf(bq->y2) > 8.0f) return NO;
-        }
         for (int k = 0; k < SFD_COMB; k++) {
             if (!isfinite(state->combLP[c][k]) || fabsf(state->combLP[c][k]) > 8.0f) {
                 return NO;
             }
         }
-    }
-    if (!isfinite(state->maxState.gain) || state->maxState.gain <= 0.0f ||
-        state->maxState.gain > 8.0f) return NO;
-    if (!isfinite(state->maxState.envelope) || fabsf(state->maxState.envelope) > 8.0f) {
-        return NO;
+        for (int b = 0; b < 10; b++) {
+            SFDBiquadState *bq = &state->teslaEqState[c][b];
+            if (!isfinite(bq->x1) || !isfinite(bq->x2) ||
+                !isfinite(bq->y1) || !isfinite(bq->y2)) return NO;
+        }
     }
     if (!isfinite(state->limiterGain) || state->limiterGain <= 0.0f ||
         state->limiterGain > 1.001f) return NO;
@@ -522,10 +778,6 @@ static BOOL SFDStateHealthy(SFDState *state) {
     }
     if (!isfinite(state->reverbWetScale) || state->reverbWetScale < 0.0f ||
         state->reverbWetScale > 1.001f) return NO;
-    if (!isfinite(state->delayWetScale) || state->delayWetScale < 0.0f ||
-        state->delayWetScale > 1.001f) return NO;
-    if (!isfinite(state->maxWetScale) || state->maxWetScale < 0.0f ||
-        state->maxWetScale > 1.001f) return NO;
     return YES;
 }
 
@@ -563,16 +815,18 @@ void SFDReportSampleRate(double sampleRate) {
 static void SFDApplyContinuousLimiter(SFDState *state, float **data, UInt32 frames,
                                       UInt32 channels, int planar,
                                       const SFDParams *params) {
-    if (!params->maxLimiter) {
-        return;
-    }
     float gain = state->limiterGain;
     if (!isfinite(gain) || gain <= 0.0f || gain > 1.0f) gain = 1.0f;
     float attack = state->limiterAttackCoeff;
+    if (params->tbLimiterHard) {
+        float sr = state->reportedSampleRate;
+        if (!(sr >= 8000.0f && sr <= 192000.0f)) sr = SFD_SAMPLE_RATE;
+        attack = expf(-1.0f / (0.0002f * sr));
+    }
     float release = state->limiterReleaseCoeff;
     if (!(attack > 0.0f && attack < 1.0f)) attack = 0.999f;
     if (!(release > 0.0f && release < 1.0f)) release = 0.9999f;
-    const float threshold = 0.95f;
+    float threshold = SFDClamp(params->tbLimiterCeiling, 0.05f, 0.99f);
     float peakHold = state->lastPeak;
     for (UInt32 i = 0; i < frames; i++) {
         float peak = 0.0f;
@@ -611,8 +865,11 @@ static void SFDApplyContinuousLimiter(SFDState *state, float **data, UInt32 fram
     state->lastPeak = peakHold;
 }
 
-static void SFDComputePeaking(float sampleRate, float frequency, float gainDB,
-                              float q, SFDBiquad *coeff) {
+// Filter types used by the per-band EQ.
+enum { SFDEqPeaking = 0, SFDEqLowShelf = 1, SFDEqHighShelf = 2 };
+
+static void SFDComputeBiquad(float sampleRate, int type, float frequency,
+                             float gainDB, float q, SFDBiquad *coeff) {
     if (frequency <= 20.0f || frequency >= sampleRate * 0.49f ||
         fabsf(gainDB) < 0.01f) {
         coeff->b0 = 1.0f;
@@ -625,18 +882,53 @@ static void SFDComputePeaking(float sampleRate, float frequency, float gainDB,
     float A = powf(10.0f, gainDB / 40.0f);
     float w0 = 2.0f * (float)M_PI * frequency / sampleRate;
     float cosw = cosf(w0);
-    float alpha = sinf(w0) / (2.0f * q);
-    float a0 = 1.0f + alpha / A;
-    coeff->b0 = (1.0f + alpha * A) / a0;
-    coeff->b1 = (-2.0f * cosw) / a0;
-    coeff->b2 = (1.0f - alpha * A) / a0;
-    coeff->a1 = (-2.0f * cosw) / a0;
-    coeff->a2 = (1.0f - alpha / A) / a0;
+    float sinw = sinf(w0);
+    float a0 = 1.0f;
+    if (type == SFDEqLowShelf || type == SFDEqHighShelf) {
+        float qSafe = SFDClamp(q, 0.3f, 8.0f);
+        float alpha = sinw * 0.5f *
+                      sqrtf((A + 1.0f / A) * (1.0f / qSafe - 1.0f) + 2.0f);
+        float twoSqrtAAlpha = 2.0f * sqrtf(A) * alpha;
+        if (type == SFDEqLowShelf) {
+            coeff->b0 = A * ((A + 1.0f) - (A - 1.0f) * cosw + twoSqrtAAlpha);
+            coeff->b1 = 2.0f * A * ((A - 1.0f) - (A + 1.0f) * cosw);
+            coeff->b2 = A * ((A + 1.0f) - (A - 1.0f) * cosw - twoSqrtAAlpha);
+            a0 = (A + 1.0f) + (A - 1.0f) * cosw + twoSqrtAAlpha;
+            coeff->a1 = -2.0f * ((A - 1.0f) + (A + 1.0f) * cosw);
+            coeff->a2 = (A + 1.0f) + (A - 1.0f) * cosw - twoSqrtAAlpha;
+        } else {
+            coeff->b0 = A * ((A + 1.0f) + (A - 1.0f) * cosw + twoSqrtAAlpha);
+            coeff->b1 = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * cosw);
+            coeff->b2 = A * ((A + 1.0f) + (A - 1.0f) * cosw - twoSqrtAAlpha);
+            a0 = (A + 1.0f) - (A - 1.0f) * cosw + twoSqrtAAlpha;
+            coeff->a1 = 2.0f * ((A - 1.0f) - (A + 1.0f) * cosw);
+            coeff->a2 = (A + 1.0f) - (A - 1.0f) * cosw - twoSqrtAAlpha;
+        }
+    } else {
+        float qSafe = SFDClamp(q, 0.3f, 8.0f);
+        float alpha = sinw / (2.0f * qSafe);
+        a0 = 1.0f + alpha / A;
+        coeff->b0 = (1.0f + alpha * A) / a0;
+        coeff->b1 = (-2.0f * cosw) / a0;
+        coeff->b2 = (1.0f - alpha * A) / a0;
+        coeff->a1 = (-2.0f * cosw) / a0;
+        coeff->a2 = (1.0f - alpha / A) / a0;
+        return;
+    }
+    if (fabsf(a0) < 1e-9f) {
+        coeff->b0 = 1.0f;
+        coeff->b1 = coeff->b2 = coeff->a1 = coeff->a2 = 0.0f;
+        return;
+    }
+    coeff->b0 /= a0;
+    coeff->b1 /= a0;
+    coeff->b2 /= a0;
+    coeff->a1 /= a0;
+    coeff->a2 /= a0;
 }
 
 static inline float SFDBiquadStepRaw(SFDBiquadState *state,
-                                     const SFDBiquad *coeff, float input) {
-    float output = coeff->b0 * input + coeff->b1 * state->x1 +
+                                     const SFDBiquad *coeff, float input) {    float output = coeff->b0 * input + coeff->b1 * state->x1 +
                    coeff->b2 * state->x2 - coeff->a1 * state->y1 -
                    coeff->a2 * state->y2;
     state->x2 = state->x1;
@@ -646,14 +938,16 @@ static inline float SFDBiquadStepRaw(SFDBiquadState *state,
     return output;
 }
 
-static inline float SFDReverbStep(SFDState *state, UInt32 channel, float input,
-                                  const SFDParams *params, float wet) {
+static inline float SFDReverbCore(SFDState *state, UInt32 channel, float input,
+                                  const SFDParams *params, float damping,
+                                  float diffusion) {
     float sum = 0.0f;
+    float lpCoeff = SFDClamp(damping, 0.0f, 0.95f);
     for (int k = 0; k < SFD_COMB; k++) {
         UInt32 index = state->combIndex[channel][k];
         float delayed = state->combBuffer[channel][k][index];
-        state->combLP[channel][k] = delayed * 0.75f +
-                                    state->combLP[channel][k] * 0.25f;
+        state->combLP[channel][k] = delayed * (1.0f - lpCoeff) +
+                                    state->combLP[channel][k] * lpCoeff;
         // Feedback stays well inside the stable range and is always damped.
         float feedback = params->combFeedback[channel][k];
         if (!isfinite(feedback)) feedback = 0.0f;
@@ -669,83 +963,88 @@ static inline float SFDReverbStep(SFDState *state, UInt32 channel, float input,
         sum += delayed;
     }
     float value = sum * 0.25f;
+    // Diffusion drives the allpass coefficient (0.30 fully diffuse .. 0.70).
+    float g = SFDClamp(0.30f + 0.40f * diffusion, 0.0f, 0.70f);
     for (int a = 0; a < SFD_ALLPASS; a++) {
         UInt32 index = state->allpassIndex[channel][a];
         float buffered = state->allpassBuffer[channel][a][index];
         float output = -value + buffered;
-        state->allpassBuffer[channel][a][index] = value + buffered * 0.5f;
+        state->allpassBuffer[channel][a][index] = value + buffered * g;
         index++;
         if (index >= state->allpassLength[channel][a]) index = 0;
         state->allpassIndex[channel][a] = index;
         value = output;
     }
-    value *= params->reverbGain;
-    return input * (1.0f - wet) + value * wet;
+    return value;
 }
 
-static void SFDProcessChannelEQ(SFDState *state, UInt32 channel, float *samples,
-                                UInt32 frames, const SFDParams *params) {
-    SFDBiquadState *biquads = state->eqState[channel];
+// Reverb stage with wet pre-delay, damping, diffusion and stereo width.
+// Runs per frame so the pre-delay write pointer stays shared and the wet
+// signal of both channels can be widened before the dry/wet mix.
+static void SFDProcessReverb(SFDState *state, float **data, UInt32 frames,
+                             UInt32 channels, int planar,
+                             const SFDParams *params, float wet, float sr) {
+    UInt32 cap = state->reverbPreCapacity;
+    UInt32 preDelay = (UInt32)(SFDClamp(params->reverbPreDelayMs, 0.0f, 80.0f) *
+                               0.001f * sr);
+    if (cap > 0 && preDelay >= cap) preDelay = cap - 1;
+    UInt32 write = state->reverbPreIndex;
+    if (cap > 0 && write >= cap) write = 0;
+    float wetMix = SFDClamp(wet, 0.0f, 1.0f);
+    float width = SFDClamp(params->reverbWidth, 0.0f, 1.0f);
     for (UInt32 i = 0; i < frames; i++) {
-        float value = samples[i];
-        for (int b = 0; b < SFD_EQ_BANDS; b++) {
-            value = SFDBiquadStepRaw(&biquads[b], &params->eq[b], value);
-        }
-        samples[i] = value * params->eqGain;
-    }
-}
-
-static void SFDProcessDelay(SFDState *state, float **data, UInt32 frames,
-                            UInt32 channels, int planar, const SFDParams *params,
-                            float wet) {
-    UInt32 delaySamples = (UInt32)(params->delayTime * SFD_SAMPLE_RATE);
-    if (delaySamples < 1) delaySamples = 1;
-    if (delaySamples >= state->delayCapacity) delaySamples = state->delayCapacity - 1;
-    float feedback = params->delayFeedback;
-    if (!isfinite(feedback)) feedback = 0.0f;
-    if (feedback > 0.85f) feedback = 0.85f;
-    if (feedback < -0.85f) feedback = -0.85f;
-    for (UInt32 i = 0; i < frames; i++) {
-        UInt32 read = (state->delayWrite + state->delayCapacity - delaySamples) %
-                      state->delayCapacity;
+        float dry[SFD_MAX_CHANNELS];
+        float wetSig[SFD_MAX_CHANNELS];
         for (UInt32 c = 0; c < channels; c++) {
-            float input = planar ? data[c][i] : data[0][i * channels + c];
-            float delayed = state->delayBuffer[c][read];
-            state->delayLP[c] = delayed * (1.0f - params->delayLPAlpha) +
-                                state->delayLP[c] * params->delayLPAlpha;
-            float feed = fabsf(input) < 1e-7f ? 0.0f : input;
-            state->delayBuffer[c][state->delayWrite] =
-                feed + state->delayLP[c] * feedback;
-            float output = input * (1.0f - wet) + delayed * wet;
+            float x = planar ? data[c][i] : data[0][i * channels + c];
+            dry[c] = x;
+            float delayed = x;
+            if (cap > 0 && state->reverbPreBuffer[c]) {
+                state->reverbPreBuffer[c][write] = x;
+                UInt32 read = write + cap - preDelay;
+                if (read >= cap) read -= cap;
+                delayed = state->reverbPreBuffer[c][read];
+            }
+            wetSig[c] = SFDReverbCore(state, c, delayed, params,
+                                      params->reverbDamping,
+                                      params->reverbDiffusion) *
+                        params->reverbGain;
+        }
+        if (channels >= 2 && width < 0.999f) {
+            float mid = (wetSig[0] + wetSig[1]) * 0.5f;
+            float side = (wetSig[0] - wetSig[1]) * 0.5f * width;
+            wetSig[0] = mid + side;
+            wetSig[1] = mid - side;
+        }
+        for (UInt32 c = 0; c < channels; c++) {
+            float out = dry[c] * (1.0f - wetMix) + wetSig[c] * wetMix;
             if (planar) {
-                data[c][i] = output;
+                data[c][i] = out;
             } else {
-                data[0][i * channels + c] = output;
+                data[0][i * channels + c] = out;
             }
         }
-        state->delayWrite++;
-        if (state->delayWrite >= state->delayCapacity) state->delayWrite = 0;
+        if (cap > 0) {
+            write++;
+            if (write >= cap) write = 0;
+        }
     }
-}
-
-static void SFDProcessMax(SFDState *state, float **data, UInt32 frames,
-                          UInt32 channels, int planar, const SFDParams *params) {
-    if (!params->maxEnabled) {
-        return;
-    }
-    SFMaxDSPProcess(&state->maxState, &params->maxParams, data, frames,
-                    channels, planar);
+    state->reverbPreIndex = write;
 }
 
 // Noise gate: about -70 dBFS with a slow release.  Quiet passages that stay
 // above the threshold are not chopped, only a rising noise floor is pulled down.
 static void SFDProcessNoiseGate(SFDState *state, float **data, UInt32 frames,
-                                UInt32 channels, int planar) {
-    const float threshold = 0.00031622776f; // -70 dBFS
+                                UInt32 channels, int planar,
+                                const SFDParams *params, float sr) {
+    float threshold = params->gateThreshold > 1e-6f ? params->gateThreshold
+                                                    : 0.00031622776f;
+    float attackMs = SFDClamp(params->gateAttackMs, 0.5f, 50.0f);
+    float releaseMs = SFDClamp(params->gateReleaseMs, 20.0f, 1000.0f);
+    float attack = expf(-1.0f / (attackMs * 0.001f * sr));
+    float release = expf(-1.0f / (releaseMs * 0.001f * sr));
     float gate = state->gateGain;
     if (!(gate >= 0.0f && gate <= 1.0f)) gate = 1.0f;
-    float attack = state->gateAttackCoeff;
-    float release = state->gateReleaseCoeff;
     if (!(attack > 0.0f && attack < 1.0f)) attack = 0.9958f;
     if (!(release > 0.0f && release < 1.0f)) release = 0.99993f;
     for (UInt32 i = 0; i < frames; i++) {
@@ -828,7 +1127,8 @@ static float SFDMeasureRms(float **data, UInt32 frames, UInt32 channels,
 }
 
 static void SFDProcessBalanceLimit(SFDState *state, float **data, UInt32 frames,
-                                   UInt32 channels, int planar, const SFDParams *params) {
+                                   UInt32 channels, int planar,
+                                   const SFDParams *params, float sr) {
     if (params->balanceL != 1.0f && channels >= 1) {
         for (UInt32 i = 0; i < frames; i++) {
             if (planar) {
@@ -867,7 +1167,9 @@ static void SFDProcessBalanceLimit(SFDState *state, float **data, UInt32 frames,
         state->dcX1[c] = x1;
         state->dcY1[c] = y1;
     }
-    SFDProcessNoiseGate(state, data, frames, channels, planar);
+    if (!params->minimalMode) {
+        SFDProcessNoiseGate(state, data, frames, channels, planar, params, sr);
+    }
     SFDApplyAutoGain(state, data, frames, channels, planar);
     SFDApplyContinuousLimiter(state, data, frames, channels, planar, params);
 }
@@ -884,12 +1186,11 @@ static inline uint32_t SFDSwitchKey(const SFDParams *params) {
     if (!params) return 0;
     uint32_t key = 0;
     if (params->enabled) key |= 1u;
-    if (params->bypass) key |= 2u;
-    if (params->eqEnabled) key |= 4u;
+    if (params->teslaEnabled) key |= 4u;
     if (params->reverbEnabled) key |= 8u;
-    if (params->delayEnabled) key |= 16u;
-    if (params->maxEnabled) key |= 32u;
-    if (params->maxLimiter) key |= 64u;
+    if (params->spatialEnabled) key |= 16u;
+    if (params->tbEnabled) key |= 32u;
+    if (params->tbLimiterHard) key |= 128u;
     return key;
 }
 
@@ -903,14 +1204,9 @@ static inline float SFDWetLimit(float wet, float scale) {
     return wet * scale;
 }
 
-// Drops any reverb/delay tail so digital silence cannot keep a loop alive.
+// Drops any reverb tail so digital silence cannot keep a loop alive.
 static void SFDClearFeedbackBuffers(SFDState *state) {
     for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
-        if (state->delayBuffer[c] && state->delayCapacity) {
-            memset(state->delayBuffer[c], 0,
-                   state->delayCapacity * sizeof(float));
-        }
-        state->delayLP[c] = 0.0f;
         for (int k = 0; k < SFD_COMB; k++) {
             if (state->combBuffer[c][k] && state->combLength[c][k]) {
                 memset(state->combBuffer[c][k], 0,
@@ -926,8 +1222,12 @@ static void SFDClearFeedbackBuffers(SFDState *state) {
             }
             state->allpassIndex[c][a] = 0;
         }
+        if (state->reverbPreBuffer[c] && state->reverbPreCapacity) {
+            memset(state->reverbPreBuffer[c], 0,
+                   state->reverbPreCapacity * sizeof(float));
+        }
     }
-    state->delayWrite = 0;
+    state->reverbPreIndex = 0;
     state->silenceFrames = 0.0f;
 }
 
@@ -967,6 +1267,189 @@ static void SFDGuardEffect(SFDState *state, int which, float inRms, float outRms
     *scale = value;
 }
 
+// Tesla 10-band EQ at iOS system frequencies (32 Hz ... 16 kHz).
+static void SFDProcessTeslaEQ(SFDState *state, float **data, UInt32 frames,
+                              UInt32 channels, BOOL planar,
+                              const SFDParams *params) {
+    float sr = SFDSampleRateForState(state);
+    // Rebuild at the real sample rate: a 48 kHz stream with 44.1 kHz
+    // coefficients would put every band a semitone or two off.
+    SFDBiquad coeffs[SF_TESLA_BAND_COUNT];
+    for (int b = 0; b < SF_TESLA_BAND_COUNT; b++) {
+        SFDComputeBiquad(sr, params->teslaEqType[b], params->teslaEqFreq[b],
+                         params->teslaEqGain[b], params->teslaEqQ[b],
+                         &coeffs[b]);
+    }
+    for (UInt32 c = 0; c < channels; c++) {
+        SFDBiquadState *biquads = state->teslaEqState[c];
+        if (planar) {
+            for (UInt32 i = 0; i < frames; i++) {
+                float value = data[c][i];
+                for (int b = 0; b < SF_TESLA_BAND_COUNT; b++) {
+                    value = SFDBiquadStepRaw(&biquads[b], &coeffs[b], value);
+                }
+                data[c][i] = value;
+            }
+        } else {
+            for (UInt32 i = 0; i < frames; i++) {
+                UInt32 index = i * channels + c;
+                float value = data[0][index];
+                for (int b = 0; b < SF_TESLA_BAND_COUNT; b++) {
+                    value = SFDBiquadStepRaw(&biquads[b], &coeffs[b], value);
+                }
+                data[0][index] = value;
+            }
+        }
+    }
+}
+
+// Tesla preset engine modules.  Everything here is preallocated: no malloc,
+// no locks, no Objective-C on the audio thread.  The stage runs planar only
+// (the host path always deinterleaves into scratch first).
+static void SFDProcessTeslaModules(SFDState *state, float **data, UInt32 frames,
+                                   UInt32 channels, int planar,
+                                   const SFDParams *params, float sr,
+                                   float inRms) {
+    if (!planar || frames == 0) return;
+
+    // 1. Virtual bass: low band + a squared harmonic, DC-blocked.
+    if (params->tbVirtualBass > 0.001f) {
+        float alpha = 1.0f - expf(-2.0f * (float)M_PI * 120.0f / sr);
+        float amount = params->tbVirtualBass * 0.8f;
+        for (UInt32 c = 0; c < channels; c++) {
+            float low = state->tbVbLow[c];
+            float x1 = state->tbVbDcX[c];
+            float y1 = state->tbVbDcY[c];
+            for (UInt32 i = 0; i < frames; i++) {
+                float x = data[c][i];
+                low += alpha * (x - low);
+                float harm = low * fabsf(low) * 1.5f;
+                float dc = harm - x1 + 0.995f * y1;
+                x1 = harm;
+                y1 = dc;
+                data[c][i] = x + dc * amount;
+            }
+            state->tbVbLow[c] = low;
+            state->tbVbDcX[c] = x1;
+            state->tbVbDcY[c] = y1;
+        }
+    }
+
+    // 2. HRTF / height layer: short 4-tap FIR + high-frequency cue and a small
+    //    cross-ear shadow.  Simplified kernel, not a measured HRIR dataset.
+    if (params->tbHRTF > 0.001f) {
+        float amount = params->tbHRTF;
+        float hpAlpha = 1.0f - expf(-2.0f * (float)M_PI * 6000.0f / sr);
+        int pos = state->tbHrtfPos & 7;
+        for (UInt32 i = 0; i < frames; i++) {
+            for (UInt32 c = 0; c < channels; c++) {
+                state->tbHrtfHist[c][pos] = data[c][i];
+            }
+            float out[SFD_MAX_CHANNELS] = {0};
+            for (UInt32 c = 0; c < channels; c++) {
+                int p1 = (pos + 7) & 7;
+                int p2 = (pos + 6) & 7;
+                int p3 = (pos + 5) & 7;
+                float x = data[c][i];
+                float lp = state->tbHrtfLp[c] + hpAlpha * (x - state->tbHrtfLp[c]);
+                state->tbHrtfLp[c] = lp;
+                float fir = 0.72f * state->tbHrtfHist[c][pos] +
+                            0.20f * state->tbHrtfHist[c][p1] +
+                            0.10f * state->tbHrtfHist[c][p2] -
+                            0.05f * state->tbHrtfHist[c][p3];
+                out[c] = x + amount * ((fir - x) + 0.25f * (x - lp));
+            }
+            if (channels >= 2) {
+                int pd = (pos + 2) & 7; // about 6 samples of interaural delay
+                out[0] -= amount * 0.08f * state->tbHrtfHist[1][pd];
+                out[1] -= amount * 0.08f * state->tbHrtfHist[0][pd];
+            }
+            for (UInt32 c = 0; c < channels; c++) {
+                data[c][i] = out[c];
+            }
+            pos = (pos + 1) & 7;
+        }
+        state->tbHrtfPos = pos;
+    }
+
+    // 3. Early reflections: four fixed taps scaled by the preset amount.
+    if (params->tbEarly > 0.001f && state->tbErCapacity > 4) {
+        UInt32 cap = state->tbErCapacity;
+        UInt32 d1 = (UInt32)(0.0063f * sr);
+        UInt32 d2 = (UInt32)(0.0117f * sr);
+        UInt32 d3 = (UInt32)(0.0179f * sr);
+        UInt32 d4 = (UInt32)(0.0241f * sr);
+        d1 = d1 < 1 ? 1 : (d1 >= cap ? cap - 1 : d1);
+        d2 = d2 < 1 ? 1 : (d2 >= cap ? cap - 1 : d2);
+        d3 = d3 < 1 ? 1 : (d3 >= cap ? cap - 1 : d3);
+        d4 = d4 < 1 ? 1 : (d4 >= cap ? cap - 1 : d4);
+        float amount = params->tbEarly;
+        UInt32 write = state->tbErIndex;
+        if (write >= cap) write = 0;
+        for (UInt32 i = 0; i < frames; i++) {
+            UInt32 r1 = (write + cap - d1) % cap;
+            UInt32 r2 = (write + cap - d2) % cap;
+            UInt32 r3 = (write + cap - d3) % cap;
+            UInt32 r4 = (write + cap - d4) % cap;
+            for (UInt32 c = 0; c < channels; c++) {
+                float x = data[c][i];
+                float *buf = state->tbErBuffer[c];
+                float e = 0.35f * buf[r1] + 0.25f * buf[r2] +
+                          0.18f * buf[r3] + 0.12f * buf[r4];
+                buf[write] = x;
+                data[c][i] = x + e * amount;
+            }
+            write++;
+            if (write >= cap) write = 0;
+        }
+        state->tbErIndex = write;
+    }
+
+    // 4. Compressor: threshold / ratio / attack / release / knee / makeup.
+    BOOL compOn = params->tbCompRatio > 1.01f;
+    if (compOn) {
+        float ratio = params->tbCompRatio > 1.0f ? params->tbCompRatio : 1.0f;
+        float threshold = params->tbCompThreshold > 1e-4f
+            ? params->tbCompThreshold : 0.125f;
+        float knee = SFDClamp(params->tbCompKneeDb, 0.0f, 24.0f);
+        float attackMs = SFDClamp(params->tbCompAttackMs, 0.1f, 100.0f);
+        float releaseMs = SFDClamp(params->tbCompReleaseMs, 5.0f, 2000.0f);
+        float makeup = params->tbCompMakeup > 0.01f ? params->tbCompMakeup : 1.0f;
+        float att = expf(-1.0f / (attackMs * 0.001f * sr));
+        float rel = expf(-1.0f / (releaseMs * 0.001f * sr));
+        float slope = 1.0f / ratio - 1.0f; // <= 0
+        for (UInt32 c = 0; c < channels; c++) {
+            float env = state->tbCompEnv[c];
+            float compGain = state->tbCompGain[c];
+            if (!(compGain > 0.0f && compGain <= 1.0f)) compGain = 1.0f;
+            if (!(env >= 0.0f)) env = 0.0f;
+            for (UInt32 i = 0; i < frames; i++) {
+                float x = data[c][i];
+                float mag = fabsf(x);
+                env = mag > env ? mag : env * rel;
+                float target = 1.0f;
+                if (env > threshold) {
+                    float overDb = 20.0f * log10f(env / threshold);
+                    float grDb;
+                    if (knee > 0.01f && overDb < knee * 0.5f) {
+                        float t = overDb + knee * 0.5f;
+                        grDb = (t * t / (2.0f * knee)) * slope;
+                    } else {
+                        grDb = overDb * slope;
+                    }
+                    target = powf(10.0f, grDb / 20.0f);
+                }
+                float coeff = target < compGain ? att : rel;
+                compGain = coeff * compGain + (1.0f - coeff) * target;
+                if (!(compGain > 0.0f && compGain <= 1.0f)) compGain = 1.0f;
+                data[c][i] = x * compGain * makeup;
+            }
+            state->tbCompEnv[c] = env;
+            state->tbCompGain[c] = compGain;
+        }
+    }
+}
+
 // Tesla immersive presets: Mid/Side widening + short cross-feed + optional
 // Haas delay.  This is real spatial processing, not extra reverb wet.
 static void SFDProcessSpatial(SFDState *state, float **data, UInt32 frames,
@@ -1003,6 +1486,258 @@ static void SFDProcessSpatial(SFDState *state, float **data, UInt32 frames,
     state->spatialIndex = write;
 }
 
+// --- P1 dynamic processing -------------------------------------------------
+
+static void SFDComputeButterworth(float sr, float frequency, int highpass,
+                                  SFDBiquad *coeff) {
+    float f = SFDClamp(frequency, 20.0f, sr * 0.45f);
+    float w0 = 2.0f * (float)M_PI * f / sr;
+    float cosw = cosf(w0);
+    float sinw = sinf(w0);
+    float alpha = sinw / (2.0f * 0.70710678f);
+    float a0 = 1.0f + alpha;
+    if (!highpass) {
+        coeff->b0 = (1.0f - cosw) * 0.5f / a0;
+        coeff->b1 = (1.0f - cosw) / a0;
+        coeff->b2 = coeff->b0;
+    } else {
+        coeff->b0 = (1.0f + cosw) * 0.5f / a0;
+        coeff->b1 = -(1.0f + cosw) / a0;
+        coeff->b2 = coeff->b0;
+    }
+    coeff->a1 = -2.0f * cosw / a0;
+    coeff->a2 = (1.0f - alpha) / a0;
+}
+
+static inline float SFDBiquadStepBlock(float *s, const SFDBiquad *c, float x) {
+    float y = c->b0 * x + c->b1 * s[0] + c->b2 * s[1] -
+              c->a1 * s[2] - c->a2 * s[3];
+    s[1] = s[0];
+    s[0] = x;
+    s[3] = s[2];
+    s[2] = y;
+    return y;
+}
+
+static inline float SFDBandGain(float magnitude, float threshold, float ratio,
+                                float *env, float *gain,
+                                float att, float rel) {
+    *env = magnitude > *env ? magnitude : *env * rel;
+    float target = 1.0f;
+    if (*env > threshold && threshold > 1e-6f) {
+        target = powf(*env / threshold, 1.0f / ratio - 1.0f);
+    }
+    float coeff = target < *gain ? att : rel;
+    *gain = coeff * (*gain) + (1.0f - coeff) * target;
+    if (!(*gain > 0.0f && *gain <= 1.0f)) {
+        *gain = 1.0f;
+    }
+    return *gain;
+}
+
+// Three-band (low < 250 Hz, mid, high > 4 kHz) compressor.
+static void SFDProcessMultiband(SFDState *state, float **data, UInt32 frames,
+                                UInt32 channels, int planar,
+                                const SFDParams *params, float sr) {
+    if (!params->mbActive) {
+        return;
+    }
+    SFDBiquad lp, hp;
+    SFDComputeButterworth(sr, 250.0f, 0, &lp);
+    SFDComputeButterworth(sr, 4000.0f, 1, &hp);
+    float att = expf(-1.0f / (0.008f * sr));
+    float rel = expf(-1.0f / (0.150f * sr));
+    if (!(att > 0.0f && att < 1.0f)) att = 0.999f;
+    if (!(rel > 0.0f && rel < 1.0f)) rel = 0.9998f;
+    float thresholds[3] = {params->mbLowTh, params->mbMidTh, params->mbHighTh};
+    float ratios[3] = {params->mbLowRatio, params->mbMidRatio,
+                       params->mbHighRatio};
+    for (UInt32 i = 0; i < frames; i++) {
+        for (UInt32 c = 0; c < channels; c++) {
+            float x = planar ? data[c][i] : data[0][i * channels + c];
+            float low = SFDBiquadStepBlock(state->mbLpState[c], &lp, x);
+            float rest = x - low;
+            float high = SFDBiquadStepBlock(state->mbHpState[c], &hp, rest);
+            float mid = rest - high;
+            float bands[3] = {low, mid, high};
+            float out = 0.0f;
+            for (int b = 0; b < 3; b++) {
+                float g = SFDBandGain(fabsf(bands[b]), thresholds[b],
+                                      ratios[b], &state->mbEnv[c][b],
+                                      &state->mbGain[c][b], att, rel);
+                out += bands[b] * g;
+            }
+            if (planar) {
+                data[c][i] = out;
+            } else {
+                data[0][i * channels + c] = out;
+            }
+        }
+    }
+}
+
+// Sibilance control: split off the 5.5 kHz+ band and duck it when it spikes.
+static void SFDProcessDeEsser(SFDState *state, float **data, UInt32 frames,
+                              UInt32 channels, int planar,
+                              const SFDParams *params, float sr) {
+    if (!params->deEsserActive) {
+        return;
+    }
+    float amount = SFDClamp(params->deEsserAmount, 0.0f, 1.0f);
+    float a = 1.0f - expf(-2.0f * (float)M_PI * 5500.0f / sr);
+    float att = expf(-1.0f / (0.002f * sr));
+    float rel = expf(-1.0f / (0.060f * sr));
+    if (!(att > 0.0f && att < 1.0f)) att = 0.99f;
+    if (!(rel > 0.0f && rel < 1.0f)) rel = 0.9997f;
+    float env = state->deEsserEnv;
+    float gain = state->deEsserGain;
+    if (!(gain > 0.0f && gain <= 1.0f)) gain = 1.0f;
+    const float threshold = 0.02f; // about -34 dBFS of sibilance
+    float highBuf[SFD_MAX_CHANNELS];
+    for (UInt32 i = 0; i < frames; i++) {
+        float peak = 0.0f;
+        for (UInt32 c = 0; c < channels; c++) {
+            float x = planar ? data[c][i] : data[0][i * channels + c];
+            float low = state->deEsserLp[c] + a * (x - state->deEsserLp[c]);
+            state->deEsserLp[c] = low;
+            highBuf[c] = x - low;
+            float m = fabsf(highBuf[c]);
+            if (m > peak) peak = m;
+        }
+        env = peak > env ? peak : env * rel;
+        float target = 1.0f;
+        if (env > threshold) target = threshold / env;
+        float coeff = target < gain ? att : rel;
+        gain = coeff * gain + (1.0f - coeff) * target;
+        if (!(gain > 0.0f && gain <= 1.0f)) gain = 1.0f;
+        float applied = 1.0f - amount * (1.0f - gain);
+        for (UInt32 c = 0; c < channels; c++) {
+            float out = state->deEsserLp[c] + highBuf[c] * applied;
+            if (planar) {
+                data[c][i] = out;
+            } else {
+                data[0][i * channels + c] = out;
+            }
+        }
+    }
+    state->deEsserEnv = env;
+    state->deEsserGain = gain;
+}
+
+// Loudness target: slow RMS-based gain so short clips land near the chosen LUFS.
+static void SFDProcessLoudness(SFDState *state, float **data, UInt32 frames,
+                               UInt32 channels, int planar,
+                               const SFDParams *params, float sr) {
+    if (!params->loudnessActive) {
+        return;
+    }
+    double sum = 0.0;
+    for (UInt32 i = 0; i < frames; i++) {
+        for (UInt32 c = 0; c < channels; c++) {
+            float x = planar ? data[c][i] : data[0][i * channels + c];
+            sum += (double)x * x;
+        }
+    }
+    double count = (double)frames * (double)channels;
+    float rms = count > 0.0 ? (float)sqrt(sum / count) : 0.0f;
+    if (rms < 1e-4f) {
+        return; // never lift the noise floor
+    }
+    float lufs = -0.691f + 20.0f * log10f(rms);
+    float gainDb = SFDClamp(params->loudnessTargetLufs - lufs, -12.0f, 12.0f);
+    float desired = powf(10.0f, gainDb / 20.0f);
+    float att = expf(-(float)frames / (0.25f * sr));
+    float rel = expf(-(float)frames / (1.0f * sr));
+    if (!(att > 0.0f && att < 1.0f)) att = 0.95f;
+    if (!(rel > 0.0f && rel < 1.0f)) rel = 0.99f;
+    float gain = state->loudGain;
+    if (!(gain > 0.0f && gain <= 8.0f)) gain = 1.0f;
+    float coeff = desired < gain ? att : rel;
+    gain = coeff * gain + (1.0f - coeff) * desired;
+    state->loudGain = gain;
+    for (UInt32 i = 0; i < frames; i++) {
+        for (UInt32 c = 0; c < channels; c++) {
+            if (planar) {
+                data[c][i] *= gain;
+            } else {
+                data[0][i * channels + c] *= gain;
+            }
+        }
+    }
+}
+
+// Phase invert, per-channel alignment delay and Mid/Side balance.
+static void SFDProcessAlignment(SFDState *state, float **data, UInt32 frames,
+                                UInt32 channels, int planar,
+                                const SFDParams *params, float sr) {
+    BOOL invert = params->phaseInvertL || params->phaseInvertR;
+    BOOL delayed = params->delayLMs > 0.001f || params->delayRMs > 0.001f;
+    BOOL ms = channels >= 2 && fabsf(params->msBalance) > 0.001f;
+    if (!invert && !delayed && !ms) {
+        return;
+    }
+    UInt32 cap = state->alignCapacity;
+    UInt32 write = state->alignIndex;
+    if (cap > 0 && write >= cap) write = 0;
+    UInt32 dL = (UInt32)(SFDClamp(params->delayLMs, 0.0f, 5.0f) * 0.001f * sr);
+    UInt32 dR = (UInt32)(SFDClamp(params->delayRMs, 0.0f, 5.0f) * 0.001f * sr);
+    if (cap > 0) {
+        if (dL >= cap) dL = cap - 1;
+        if (dR >= cap) dR = cap - 1;
+    }
+    float balance = SFDClamp(params->msBalance, -1.0f, 1.0f);
+    float midGain = balance < 0.0f ? 1.0f + balance : 1.0f;
+    float sideGain = balance > 0.0f ? 1.0f + balance : 1.0f;
+    float ch[SFD_MAX_CHANNELS];
+    for (UInt32 i = 0; i < frames; i++) {
+        for (UInt32 c = 0; c < channels; c++) {
+            float x = planar ? data[c][i] : data[0][i * channels + c];
+            if (c == 0 && params->phaseInvertL) x = -x;
+            if (c == 1 && params->phaseInvertR) x = -x;
+            if (delayed && cap > 0 && state->alignBuffer[c]) {
+                state->alignBuffer[c][write] = x;
+                UInt32 delay = (c == 0) ? dL : dR;
+                UInt32 read = write + cap - delay;
+                if (read >= cap) read -= cap;
+                x = state->alignBuffer[c][read];
+            }
+            ch[c] = x;
+        }
+        if (channels >= 2 && (midGain != 1.0f || sideGain != 1.0f)) {
+            float mid = (ch[0] + ch[1]) * 0.5f * midGain;
+            float side = (ch[0] - ch[1]) * 0.5f * sideGain;
+            ch[0] = mid + side;
+            ch[1] = mid - side;
+        }
+        for (UInt32 c = 0; c < channels; c++) {
+            if (planar) {
+                data[c][i] = ch[c];
+            } else {
+                data[0][i * channels + c] = ch[c];
+            }
+        }
+        if (delayed && cap > 0) {
+            write++;
+            if (write >= cap) write = 0;
+        }
+    }
+    state->alignIndex = write;
+}
+
+// Denormals in reverb / filter tails make ARM CPUs fall off a cliff (no
+// implicit flush), which shows up as occasional crackle. Flush-to-zero is
+// inaudible (denormals are far below -100 dBFS) and removes that cost.
+static inline void SFDEnableFlushToZero(void) {
+#if defined(__aarch64__)
+    uint64_t fpcr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    if (!(fpcr & (1ull << 24))) {
+        fpcr |= (1ull << 24);
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
+    }
+#endif
+}
+
 static void SFDDispatchDSP(SFDState *state, float **data, UInt32 frames,
                            UInt32 channels, int planar, const SFDParams *params,
                            float preRms, float *outRms) {
@@ -1016,91 +1751,50 @@ static void SFDDispatchDSP(SFDState *state, float **data, UInt32 frames,
         state->silenceFrames = 0.0f;
     }
 
-    if (params->eqEnabled) {
-        if (params->eqBandsActive) {
-            for (UInt32 c = 0; c < channels; c++) {
-                if (planar) {
-                    SFDProcessChannelEQ(state, c, data[c], frames, params);
-                } else {
-                    // Interleaved: process one channel with a strided scratch pass.
-                    SFDBiquadState *biquads = state->eqState[c];
-                    for (UInt32 i = 0; i < frames; i++) {
-                        UInt32 index = i * channels + c;
-                        float value = data[0][index];
-                        for (int b = 0; b < SFD_EQ_BANDS; b++) {
-                            value = SFDBiquadStepRaw(&biquads[b], &params->eq[b], value);
-                        }
-                        data[0][index] = value * params->eqGain;
-                    }
-                }
-            }
-        } else if (params->eqGainActive) {
-            // All bands flat: a single gain multiply is the whole EQ.
-            float gain = params->eqGain;
-            for (UInt32 c = 0; c < channels; c++) {
-                for (UInt32 i = 0; i < frames; i++) {
-                    if (planar) data[c][i] *= gain;
-                    else data[0][i * channels + c] *= gain;
-                }
+    BOOL minimal = params->minimalMode != 0;
+    BOOL eqAllowed = params->minimalMode < 2;
+
+    // Phase / alignment / M-S balancing runs before the tone stage.
+    if (eqAllowed) {
+        SFDProcessAlignment(state, data, frames, channels, planar, params, sr);
+    }
+
+    // Tesla headroom trim (automatic or user-set).
+    if (params->preGainActive && eqAllowed) {
+        float gain = params->preGain;
+        for (UInt32 c = 0; c < channels; c++) {
+            for (UInt32 i = 0; i < frames; i++) {
+                if (planar) data[c][i] *= gain;
+                else data[0][i * channels + c] *= gain;
             }
         }
     }
 
-    BOOL spatialOn = planar && params->spatialEnabled && channels >= 2;
+    BOOL teslaOn = params->teslaEnabled && params->teslaBandsActive && eqAllowed;
+    if (teslaOn) {
+        SFDProcessTeslaEQ(state, data, frames, channels, planar, params);
+    }
+    if (params->tbEnabled && !minimal) {
+        SFDProcessTeslaModules(state, data, frames, channels, planar,
+                               params, sr, preRms);
+    }
+    if (!minimal) {
+        SFDProcessMultiband(state, data, frames, channels, planar, params, sr);
+        SFDProcessDeEsser(state, data, frames, channels, planar, params, sr);
+    }
+    BOOL spatialOn = planar && params->spatialEnabled && channels >= 2 && !minimal;
     if (spatialOn) {
         SFDProcessSpatial(state, data, frames, channels, params, sr);
     }
 
-    // Performance governor and automatic isolation both narrow the chain;
-    // the stricter of the two wins.
-    int level = state->perfLevel;
-    int isolated = state->isolationStage;
-    BOOL allowReverb = level < 1 && isolated < 1;
-    BOOL allowDelay = level < 2 && isolated < 2;
-    BOOL allowMax = level < 2;
-    BOOL allowExciter = level < 1 && isolated < 3;
-    SFDParams lightParams;
-    const SFDParams *maxParams = params;
-    if (!allowMax) {
-        maxParams = NULL;
-    } else if (!allowExciter && params->maxEnabled) {
-        lightParams = *params;
-        lightParams.maxParams.exciter = 0.0f;
-        maxParams = &lightParams;
-    }
-
-    BOOL reverbActive = allowReverb && params->reverbEnabled &&
-                        params->reverbWet > 0.0f;
-    BOOL delayActive = allowDelay && params->delayEnabled &&
-                       params->delayWet > 0.0f;
-    BOOL maxActive = maxParams && maxParams->maxEnabled;
-
-    // Reuse one RMS measurement as the next stage's input so the chain does
-    // not re-scan the buffer for every effect.
+    BOOL reverbActive = params->reverbEnabled && params->reverbWet > 0.0f &&
+                        !minimal;
     float running = preRms;
-    if ((reverbActive || delayActive || maxActive) &&
-        (params->eqEnabled || spatialOn)) {
-        if (params->eqBandsActive || spatialOn) {
-            running = SFDMeasureRms(data, frames, channels, planar);
-        } else if (params->eqGainActive) {
-            running *= fabsf(params->eqGain);
-        }
-    }
-
     if (reverbActive) {
         float wet = SFDWetLimit(params->reverbWet, state->reverbWetScale);
         if (wet > 0.0f) {
-            for (UInt32 c = 0; c < channels; c++) {
-                for (UInt32 i = 0; i < frames; i++) {
-                    float input = planar ? data[c][i] : data[0][i * channels + c];
-                    float output = SFDReverbStep(state, c, input, params, wet);
-                    if (planar) {
-                        data[c][i] = output;
-                    } else {
-                        data[0][i * channels + c] = output;
-                    }
-                }
-            }
+            SFDProcessReverb(state, data, frames, channels, planar, params,
+                             wet, sr);
             float stageRms = SFDMeasureRms(data, frames, channels, planar);
             SFDGuardEffect(state, 1, running, stageRms, frames, sr,
                            &state->reverbWetScale, &state->reverbInRms,
@@ -1109,38 +1803,12 @@ static void SFDDispatchDSP(SFDState *state, float **data, UInt32 frames,
             running = stageRms;
         }
     }
-    if (delayActive) {
-        float wet = SFDWetLimit(params->delayWet, state->delayWetScale);
-        if (wet > 0.0f) {
-            SFDProcessDelay(state, data, frames, channels, planar, params, wet);
-            float stageRms = SFDMeasureRms(data, frames, channels, planar);
-            SFDGuardEffect(state, 2, running, stageRms, frames, sr,
-                           &state->delayWetScale, &state->delayInRms,
-                           &state->delayOutRms, &state->delayExcess,
-                           &state->delayGuardFired);
-            running = stageRms;
-        }
-    }
-    if (maxActive) {
-        SFDProcessMax(state, data, frames, channels, planar, maxParams);
-        float scale = state->maxWetScale;
-        if (isfinite(scale) && scale > 0.0f && scale < 0.9999f) {
-            for (UInt32 c = 0; c < channels; c++) {
-                for (UInt32 i = 0; i < frames; i++) {
-                    if (planar) data[c][i] *= scale;
-                    else data[0][i * channels + c] *= scale;
-                }
-            }
-        }
-        float stageRms = SFDMeasureRms(data, frames, channels, planar);
-        SFDGuardEffect(state, 3, running, stageRms, frames, sr,
-                       &state->maxWetScale, &state->maxInRms,
-                       &state->maxOutRms, &state->maxExcess,
-                       &state->maxGuardFired);
-        running = stageRms;
+
+    if (!minimal) {
+        SFDProcessLoudness(state, data, frames, channels, planar, params, sr);
     }
 
-    SFDProcessBalanceLimit(state, data, frames, channels, planar, params);
+    SFDProcessBalanceLimit(state, data, frames, channels, planar, params, sr);
     if (outRms) {
         *outRms = SFDMeasureRms(data, frames, channels, planar);
     }
@@ -1204,6 +1872,7 @@ static int SFDFmtBytesPerSample(int kind) {
     return 0;
 }
 
+static const char *SFDFmtName(int kind) __attribute__((unused));
 static const char *SFDFmtName(int kind) {
     switch (kind) {
         case SFDFmtF32Interleaved:
@@ -1225,8 +1894,111 @@ static const char *SFDFmtName(int kind) {
     return "未知";
 }
 
-static BOOL SFDRawLayoutOf(AudioBufferList *ioData, SFDRawLayout *out) {
-    if (!ioData || !out || ioData->mNumberBuffers == 0 ||
+// Sample size of each detected format, used to validate buffer lengths.
+static UInt32 SFDBytesPerSample(int kind) {
+    switch (kind) {
+        case SFDFmtF32Interleaved:
+        case SFDFmtF32Planar:
+        case SFDFmtI32Interleaved:
+        case SFDFmtI32Planar:
+            return 4;
+        case SFDFmtI16Interleaved:
+        case SFDFmtI16Planar:
+            return 2;
+        case SFDFmtI24Interleaved:
+        case SFDFmtI24Planar:
+            return 3;
+        case SFDFmtF64Interleaved:
+        case SFDFmtF64Planar:
+            return 8;
+        default:
+            return 4;
+    }
+}
+
+// In-place attenuation of a raw (host) buffer by a fixed factor.  Used for the
+// dry passthrough of a non-owner stream: a new stream's first audible blocks
+// would otherwise slam in at full amplitude next to the owner's output — the
+// 图文 switch "呲".  This only writes to THIS callback's own buffer (the owner
+// processes other buffers), so it cannot corrupt the owner's DSP state and
+// needs no locks.  Unsupported kinds are left dry rather than risk corruption.
+static void SFDRawScale(const SFDRawLayout *raw, const SFDFmtInfo *info,
+                        float factor, float lastSample[SFD_MAX_CHANNELS]) {
+    if (!raw || !info || !(factor > 0.0f) || factor >= 0.999f) return;
+    for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
+        lastSample[c] = 0.0f;
+    }
+    UInt32 ch = raw->channels ? raw->channels : 1;
+    switch (info->kind) {
+        case SFDFmtF32Interleaved:
+        case SFDFmtF32Planar: {
+            for (UInt32 b = 0; b < raw->buffers; b++) {
+                float *p = (float *)(void *)raw->base[b];
+                UInt32 n = raw->bytes[b] / 4;
+                if (!n) continue;
+                if (raw->planar && b < SFD_MAX_CHANNELS) {
+                    lastSample[b] = p[n - 1];
+                } else if (b == 0 && ch <= SFD_MAX_CHANNELS && n >= ch) {
+                    for (UInt32 c = 0; c < ch; c++) {
+                        lastSample[c] = p[n - ch + c];
+                    }
+                }
+                for (UInt32 i = 0; i < n; i++) {
+                    p[i] *= factor;
+                }
+            }
+            return;
+        }
+        case SFDFmtI32Interleaved:
+        case SFDFmtI32Planar: {
+            for (UInt32 b = 0; b < raw->buffers; b++) {
+                int32_t *p = (int32_t *)(void *)raw->base[b];
+                UInt32 n = raw->bytes[b] / 4;
+                if (!n) continue;
+                if (raw->planar && b < SFD_MAX_CHANNELS) {
+                    lastSample[b] = (float)p[n - 1] / 2147483648.0f;
+                } else if (b == 0 && ch <= SFD_MAX_CHANNELS && n >= ch) {
+                    for (UInt32 c = 0; c < ch; c++) {
+                        lastSample[c] = (float)p[n - ch + c] / 2147483648.0f;
+                    }
+                }
+                for (UInt32 i = 0; i < n; i++) {
+                    double v = (double)p[i] * factor;
+                    if (v > 2147483647.0) v = 2147483647.0;
+                    if (v < -2147483648.0) v = -2147483648.0;
+                    p[i] = (int32_t)v;
+                }
+            }
+            return;
+        }
+        case SFDFmtI16Interleaved:
+        case SFDFmtI16Planar: {
+            for (UInt32 b = 0; b < raw->buffers; b++) {
+                int16_t *p = (int16_t *)(void *)raw->base[b];
+                UInt32 n = raw->bytes[b] / 2;
+                if (!n) continue;
+                if (raw->planar && b < SFD_MAX_CHANNELS) {
+                    lastSample[b] = (float)p[n - 1] / 32768.0f;
+                } else if (b == 0 && ch <= SFD_MAX_CHANNELS && n >= ch) {
+                    for (UInt32 c = 0; c < ch; c++) {
+                        lastSample[c] = (float)p[n - ch + c] / 32768.0f;
+                    }
+                }
+                for (UInt32 i = 0; i < n; i++) {
+                    double v = (double)p[i] * factor;
+                    if (v > 32767.0) v = 32767.0;
+                    if (v < -32768.0) v = -32768.0;
+                    p[i] = (int16_t)v;
+                }
+            }
+            return;
+        }
+        default:
+            return; // i24 / f64: pass through untouched
+    }
+}
+
+static BOOL SFDRawLayoutOf(AudioBufferList *ioData, SFDRawLayout *out) {    if (!ioData || !out || ioData->mNumberBuffers == 0 ||
         ioData->mNumberBuffers > SFD_MAX_CHANNELS) {
         return NO;
     }
@@ -1615,6 +2387,324 @@ static void SFDScratchStore(const SFDRawLayout *raw, const SFDFmtInfo *info,
     }
 }
 
+// Stream start: write the processed signal with a 0 -> 1 gain ramp instead of
+// blending from the dry input. The dry signal is the loud, unprocessed one, so
+// starting from it is exactly what produced the loud burst on video switches.
+static void SFDScratchStoreFadeIn(const SFDRawLayout *raw, const SFDFmtInfo *info,
+                                  float *scratch[SFD_MAX_CHANNELS],
+                                  float gainStart, float gainStep) {
+    UInt32 frames = info->frames;
+    UInt32 channels = info->channels;
+    int kind = info->kind;
+    if (info->planar) {
+        for (UInt32 c = 0; c < channels; c++) {
+            uint8_t *dst = (uint8_t *)raw->base[c];
+            float *src = scratch[c];
+            float gain = gainStart;
+            for (UInt32 i = 0; i < frames; i++) {
+                float a = gain > 1.0f ? 1.0f : (gain < 0.0f ? 0.0f : gain);
+                SFDStoreConverted(dst, i, kind, src[i] * a);
+                gain += gainStep;
+            }
+        }
+        return;
+    }
+    uint8_t *dst = (uint8_t *)raw->base[0];
+    float gain = gainStart;
+    for (UInt32 i = 0; i < frames; i++) {
+        float a = gain > 1.0f ? 1.0f : (gain < 0.0f ? 0.0f : gain);
+        for (UInt32 c = 0; c < channels; c++) {
+            SFDStoreConverted(dst, i * channels + c, kind, scratch[c][i] * a);
+        }
+        gain += gainStep;
+    }
+}
+
+// De-click helper: writes the processed signal scaled by a 1 -> 0 ramp, so a
+// state reset can happen right after this block without a step in the output.
+static void SFDScratchStoreFadeOut(const SFDRawLayout *raw, const SFDFmtInfo *info,
+                                   float *scratch[SFD_MAX_CHANNELS],
+                                   float gainStart, float gainStep) {
+    UInt32 frames = info->frames;
+    UInt32 channels = info->channels;
+    int kind = info->kind;
+    if (info->planar) {
+        for (UInt32 c = 0; c < channels; c++) {
+            uint8_t *dst = (uint8_t *)raw->base[c];
+            float *src = scratch[c];
+            float gain = gainStart;
+            for (UInt32 i = 0; i < frames; i++) {
+                float a = gain > 1.0f ? 1.0f : (gain < 0.0f ? 0.0f : gain);
+                SFDStoreConverted(dst, i, kind, src[i] * a);
+                gain -= gainStep;
+            }
+        }
+        return;
+    }
+    uint8_t *dst = (uint8_t *)raw->base[0];
+    float gain = gainStart;
+    for (UInt32 i = 0; i < frames; i++) {
+        float a = gain > 1.0f ? 1.0f : (gain < 0.0f ? 0.0f : gain);
+        for (UInt32 c = 0; c < channels; c++) {
+            SFDStoreConverted(dst, i * channels + c, kind, scratch[c][i] * a);
+        }
+        gain -= gainStep;
+    }
+}
+
+// Block-boundary smoother. The first samples of a block are blended from the
+// last sample of the previous block, so a switch that hands over mid-waveform
+// (dry -> processed, new owner, new format) cannot leave a step. For normal
+// continuous audio the correction is a fraction of a sample, i.e. inaudible.
+// Block-boundary hand-off blend. When a stream switch happens (video ->
+// 图文 / 动图, or a new owner takes over) the first samples of the new block
+// are unrelated to the last emitted sample; without this blend the waveform
+// step is heard as the "呲" at the switch moment. Linear ramp from lastOut
+// over ~3 ms: keeps the waveform continuous, no level dip, no swell.
+static void
+SFDBlendBlockBoundary(SFDState *state, float **data, UInt32 frames,
+                                  UInt32 channels, float sr) {
+    if (frames < 8) {
+        return;
+    }
+    // v5.67: spread the hand-off step over a gentler ~10 ms slope.  The
+    // video -> 图文 switch arrives full-scale and unrelated to the old
+    // stream's tail (runtime log shows a step up to 0.47); a 3 ms ramp is
+    // itself heard as the "呲".  A longer, shallower slope removes the
+    // transient without touching ownership, fade or gain — it cannot
+    // produce a level pop even if the arbitration flips.
+    UInt32 guard = (UInt32)(0.010f * sr); // ~10 ms
+    if (guard < 16) guard = 16;
+    if (guard > frames * 3 / 4) guard = frames * 3 / 4;
+    float step = 1.0f / (float)guard;
+    for (UInt32 c = 0; c < channels; c++) {
+        float prev = state->lastOut[c];
+        float first = data[c][0];
+        if (!isfinite(prev) || !isfinite(first)) {
+            continue;
+        }
+        if (fabsf(first - prev) < 0.06f) {
+            continue; // continuous waveform: nothing to smooth
+        }
+        float t = 0.0f;
+        for (UInt32 i = 0; i < guard; i++) {
+            data[c][i] = prev + (data[c][i] - prev) * t;
+            t += step;
+        }
+    }
+}
+
+// Block-internal step repair. A short post (single image with sound) is often
+// cut and the next clip started *inside* one buffer, so the jump never lands on
+// a block boundary and the boundary blend cannot see it. That jump is the "呲".
+// A real step keeps its new level, while loud high-frequency audio swings back
+// around zero, so both a huge one-sample jump and a DC-level shift are required.
+static void __attribute__((unused))
+SFDRepairSteps(float *data[SFD_MAX_CHANNELS], UInt32 frames,
+                           UInt32 channels, float sr) {
+    if (frames < 64) {
+        return;
+    }
+    UInt32 half = (UInt32)(0.0012f * sr); // ~1.2 ms each side
+    if (half < 24) half = 24;
+    if (half > frames / 4) half = frames / 4;
+    int repaired = 0;
+    float maxDelta = 0.0f;
+    UInt32 maxIndex = 0;
+    for (UInt32 c = 0; c < channels && repaired < 4; c++) {
+        float *x = data[c];
+        for (UInt32 i = 16; i < frames; i++) {
+            float delta = fabsf(x[i] - x[i - 1]);
+            if (delta > maxDelta) {
+                maxDelta = delta;
+                maxIndex = i;
+            }
+        }
+    }
+    for (UInt32 c = 0; c < channels && repaired < 4; c++) {
+        float *x = data[c];
+        // Lone spike: one abnormally loud sample with quiet neighbours. This is
+        // what a one-sample garbage write at a clip boundary looks like, and it
+        // is heard as a short high-frequency "呲".
+        for (UInt32 i = 1; i + 1 < frames; i++) {
+            float value = x[i];
+            float magnitude = fabsf(value);
+            if (magnitude < 0.6f) {
+                continue;
+            }
+            float neighbours = MAX(fabsf(x[i - 1]), fabsf(x[i + 1]));
+            if (neighbours > magnitude * 0.15f) {
+                continue; // part of the waveform, not an isolated spike
+            }
+            x[i] = 0.5f * (x[i - 1] + x[i + 1]);
+            repaired++;
+        }
+        for (UInt32 i = 12; i + 12 < frames; i++) {
+            float step = x[i] - x[i - 1];
+            if (fabsf(step) < 0.6f) {
+                continue;
+            }
+            float before = 0.0f;
+            float after = 0.0f;
+            for (UInt32 k = 1; k <= 8; k++) {
+                before += x[i - k];
+                after += x[i - 1 + k];
+            }
+            before *= 0.125f;
+            after *= 0.125f;
+            if (fabsf(after - before) < 0.2f) {
+                continue; // oscillation, not a step
+            }
+            UInt32 span = half * 2;
+            if (i + span > frames) {
+                span = frames - i;
+            }
+            if (span < 8) {
+                continue;
+            }
+            float increment = 1.0f / (float)span;
+            float t = 0.0f;
+            for (UInt32 k = 0; k < span; k++) {
+                x[i + k] = before + (x[i + k] - before) * t;
+                t += increment;
+            }
+            repaired++;
+            i += span;
+        }
+    }
+    // Diagnostics: one throttled line whenever something discontinuous showed
+    // up, so the exact magnitude/position can be read from the log.
+    if (repaired > 0 || maxDelta > 0.30f) {
+        static uint64_t lastNs;
+        uint64_t now = SFDNowNs();
+        if (now - lastNs > 300000000ull) {
+            lastNs = now;
+            float peak = 0.0f;
+            for (UInt32 c = 0; c < channels; c++) {
+                for (UInt32 i = 0; i < frames; i += 8) {
+                    float magnitude = fabsf(data[c][i]);
+                    if (magnitude > peak) peak = magnitude;
+                }
+            }
+            SFLog(@"dsp click fixed=%d max=%.2f at=%u/%u peak=%.2f vals=%.2f,%.2f,%.2f,%.2f,%.2f",
+                  repaired, maxDelta, (unsigned)maxIndex, (unsigned)frames,
+                  peak,
+                  maxIndex >= 2 ? data[0][maxIndex - 2] : 0.0f,
+                  maxIndex >= 1 ? data[0][maxIndex - 1] : 0.0f,
+                  data[0][maxIndex],
+                  maxIndex + 1 < frames ? data[0][maxIndex + 1] : 0.0f,
+                  maxIndex + 2 < frames ? data[0][maxIndex + 2] : 0.0f);
+        }
+    }
+}
+
+// Short posts (image / animated image) usually end with digital silence: the
+// host stops the clip mid-waveform and pads the rest of the block with zeros.
+// That hard cut is the "呲". Music never contains exact digital zeros, so the
+// edge can be found reliably and faded instead of being cut.
+static void __attribute__((unused))
+SFDRepairDigitalEdges(float *data[SFD_MAX_CHANNELS], UInt32 frames,
+                                  UInt32 channels, float sr) {
+    if (frames < 32) {
+        return;
+    }
+    UInt32 span = (UInt32)(0.003f * sr); // 3 ms
+    if (span < 32) span = 32;
+    const float zeroLevel = 1e-4f;
+    for (UInt32 c = 0; c < channels; c++) {
+        float *x = data[c];
+        // Trailing digital silence after real audio.
+        UInt32 trailing = 0;
+        while (trailing < frames && fabsf(x[frames - 1 - trailing]) < zeroLevel) {
+            trailing++;
+        }
+        if (trailing > 0 && trailing < frames) {
+            UInt32 cut = frames - trailing;
+            UInt32 fade = MIN(span, cut);
+            if (fade >= 8) {
+                float step = 1.0f / (float)fade;
+                float gain = 1.0f;
+                for (UInt32 k = 0; k < fade; k++) {
+                    x[cut - fade + k] *= gain;
+                    gain -= step;
+                }
+            }
+        }
+        // Leading digital silence before real audio.
+        UInt32 leading = 0;
+        while (leading < frames && fabsf(x[leading]) < zeroLevel) {
+            leading++;
+        }
+        if (leading > 0 && leading < frames) {
+            UInt32 fade = MIN(span, frames - leading);
+            if (fade >= 8) {
+                float step = 1.0f / (float)fade;
+                float gain = 0.0f;
+                for (UInt32 k = 0; k < fade; k++) {
+                    x[leading + k] *= gain;
+                    gain += step;
+                }
+            }
+        }
+    }
+}
+
+// Diagnostic capture: appends the first channel as float32 to a file so the
+// exact waveform can be inspected offline. Not realtime-safe by design - it is
+// only used while the user is reproducing a problem.
+static void SFDCaptureWrite(int slot, int tag, float *data[SFD_MAX_CHANNELS],
+                            UInt32 frames, UInt32 channels) {
+    static size_t written[4];
+    static BOOL opened[4];
+    static int capTag = -1;
+    if (tag <= 0 || slot < 0 || slot > 3) {
+        return;
+    }
+    if (tag != capTag) {
+        // A new diagnostic mode: start a fresh set of files.
+        capTag = tag;
+        written[0] = written[1] = written[2] = written[3] = 0;
+        opened[0] = opened[1] = opened[2] = opened[3] = NO;
+    }
+    const size_t limit = 48000 * 8 * sizeof(float); // 8 s max
+    if (written[slot] >= limit || channels == 0 || !data[0]) {
+        return;
+    }
+    // A sandboxed app cannot use the real /tmp: the path is redirected into the
+    // app container, so write where the user can actually find the file.
+    NSString *name = [NSString stringWithFormat:@"sfk_%@_m%d.raw",
+                      slot == 0 ? @"in"
+                                : (slot == 1 ? @"out"
+                                             : (slot == 2 ? @"final" : @"skip")),
+                      tag];
+    NSString *tmpPath =
+        [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    const char *path = tmpPath.fileSystemRepresentation;
+    FILE *file = fopen(path, opened[slot] ? "ab" : "wb");
+    if (!file) {
+        static BOOL loggedFailure;
+        if (!loggedFailure) {
+            loggedFailure = YES;
+            SFLog(@"capture FAILED path=%@ errno=%d", tmpPath, errno);
+        }
+        return;
+    }
+    if (!opened[slot]) {
+        opened[slot] = YES;
+        SFLog(@"capture -> %@", tmpPath);
+    }
+    UInt32 count = frames;
+    if (written[slot] + (size_t)count * sizeof(float) > limit) {
+        count = (UInt32)((limit - written[slot]) / sizeof(float));
+    }
+    fwrite(data[0], sizeof(float), count, file);
+    fclose(file);
+    written[slot] += (size_t)count * sizeof(float);
+    if (written[slot] >= limit) {
+        SFLog(@"capture done %@", tmpPath);
+    }
+}
+
 // Scans processed output, zeroing anything invalid and reporting the peak.
 static BOOL SFDCleanOutput(float *data[SFD_MAX_CHANNELS], UInt32 frames,
                            UInt32 channels, int planar, float *outPeak) {
@@ -1640,7 +2730,7 @@ static BOOL SFDCleanOutput(float *data[SFD_MAX_CHANNELS], UInt32 frames,
 static BOOL SFDProcessingWanted(void) {
     SFDParams *snapshot = SFDCurrentSnapshot();
     SFDState *state = gSFDState;
-    if (!snapshot || !snapshot->enabled || snapshot->bypass) return NO;
+    if (!snapshot || !snapshot->enabled) return NO;
     if (!state) return NO;
     return __atomic_load_n(&state->permanent, __ATOMIC_ACQUIRE) == 0;
 }
@@ -1710,7 +2800,9 @@ static void SFDPeriodicSelfCheck(SFDState *state) {
     BOOL ratioBad = state->inRms > 1e-5f && ratio > 3.0f;
     if (!healthy || ratioBad) {
         int reason = healthy ? 2 : 1;
-        SFDResetRuntimeState(state);
+        // Reset after a fade-out instead of mid-block: clearing the filter and
+        // reverb memory while audio flows is heard as a pop.
+        state->softResetPending = 1;
         state->autoGain = 1.0f;
         state->selfCheckReason = reason;
         __atomic_add_fetch(&state->selfCheckEvents, 1, __ATOMIC_RELAXED);
@@ -1807,24 +2899,141 @@ static SFDProcessResult SFDProcessDetected(SFDState *state,
     }
 
     uint64_t started = mach_absolute_time();
+    if (params->capture) {
+        SFDCaptureWrite(0, params->captureTag, scratch, frames, channels);
+    }
     float inRms = SFDMeasureRms(scratch, frames, channels, 1);
+    float inPeak = SFDMeasurePeak(scratch, frames, channels, 1);
+    __atomic_store((float *)&gSFDInPeak, &inPeak, __ATOMIC_RELAXED);
     float outRms = 0.0f;
     SFDDispatchDSP(state, scratch, frames, channels, 1, params, inRms, &outRms);
     SFDUpdateAutoGain(state, inRms, outRms, frames);
+    SFMeterPublish(inRms, outRms);
+    state->prevOutRms = outRms;
     float peak = 0.0f;
     BOOL repaired = SFDCleanOutput(scratch, frames, channels, 1, &peak);
+    __atomic_store((float *)&gSFDOutPeak, &peak, __ATOMIC_RELAXED);
+    __atomic_add_fetch((uint64_t *)&gSFDProcessedBlocks, 1, __ATOMIC_RELAXED);
 
-    float fadeStart = state->switchFade;
-    float fadeStep = 0.0f;
-    if (fadeStart < 1.0f) {
-        float sr = SFDSampleRateForState(state);
-        fadeStep = (float)frames / (0.005f * sr);
-        if (!(fadeStep > 0.0f)) fadeStep = 1.0f;
+    float sr = SFDSampleRateForState(state);
+    BOOL softReset = state->softResetPending != 0;
+    if (params->capture) {
+        SFDCaptureWrite(1, params->captureTag, scratch, frames, channels);
     }
-    SFDScratchStore(raw, info, scratch, fadeStart, fadeStep);
-    if (fadeStart < 1.0f) {
-        float next = fadeStart + fadeStep * (float)frames;
-        state->switchFade = next > 1.0f ? 1.0f : next;
+    // NOTE: the heuristic "repair" passes (SFDRepairDigitalEdges /
+    // SFDRepairSteps) used to rewrite transients and silence edges here.  They
+    // run *after* the diagnostic capture, so they were invisible to the raw
+    // data analysis, and they alter the waveform based on guesses.  The raw DSP
+    // output was already clean, so they are disabled: any harshness they add is
+    // a regression, not a repair.
+    (void)sr;
+    // Loud onset straight out of silence: start the fade-in at zero so the
+    // first transient cannot slam the ears (common on image/text posts).
+    BOOL inputSilent = inRms < 3e-5f;
+    if (!inputSilent && state->prevInRms < 1e-4f &&
+        state->quietFrames > 0.05f * sr && inRms > 1e-3f) {
+        // Blend from the last emitted sample instead of fading from zero: the
+        // waveform stays continuous, so there is no burst *and* no audible
+        // swell at the start of an image/text post.
+        state->handoffBlend = 1;
+    }
+    if (inputSilent && state->prevInRms > 1e-3f) {
+        // Audio stops mid-waveform when a post ends: without a ramp the step
+        // down to zero is the tiny "哒" heard at the end.
+        state->handoffBlend = 1;
+    }
+    state->quietFrames = inputSilent
+        ? state->quietFrames + (float)frames : 0.0f;
+    state->prevInRms = inRms;
+    // ROLLBACK (v5.65): the hand-off level ramp (v5.63) is removed.  With the
+    // arbitration re-armed on every steal it dropped the gain of an already
+    // audible waveform by up to 75% in one sample — itself a click — and
+    // frequent steals turned it into continuous pops.  The v5.60 baseline
+    // never had this.
+    // Consume a pending hand-off blend BEFORE the fade / write-back stage:
+    // connect the first samples of this block to the last emitted sample so a
+    // stream switch (video -> 图文 / 动图, new owner) has no waveform step.
+    if (state->handoffBlend) {
+        state->handoffBlend = 0;
+        float blendStep = 0.0f;
+        for (UInt32 c = 0; c < channels; c++) {
+            float prev = state->lastOut[c];
+            if (isfinite(prev) && isfinite(scratch[c][0])) {
+                float d = fabsf(scratch[c][0] - prev);
+                if (d > blendStep) blendStep = d;
+            }
+        }
+        SFDBlendBlockBoundary(state, scratch, frames, channels, sr);
+        static uint64_t lastBlendLogNs;
+        uint64_t blendNow = SFDNowNs();
+        if (blendStep > 0.06f && blendNow - lastBlendLogNs > 1000000000ull) {
+            lastBlendLogNs = blendNow;
+            SFLog(@"dsp handoff blend step=%.2f frames=%u ch=%u",
+                  blendStep, (unsigned)frames, (unsigned)channels);
+        }
+    }
+    if (softReset && state->streamFade >= 1.0f) {
+        state->softResetPending = 0;
+        // Ramp down across this block, then clear the DSP memory. The next
+        // block fades back in from silence, so no step ever reaches the ears.
+        float step = 1.0f / (0.008f * sr); // 8 ms fade-out
+        if (!(step > 0.0f)) step = 1.0f;
+        SFDScratchStoreFadeOut(raw, info, scratch, 1.0f, step);
+        SFDResetRuntimeState(state); // switchFade / streamFade restart at 0
+    } else if (softReset) {
+        // Already near silence (stream fade-in in progress): reset and restart
+        // the fade-in from the current point.
+        state->softResetPending = 0;
+        SFDResetRuntimeState(state);
+        float step = 1.0f / (0.040f * sr);
+        if (!(step > 0.0f)) step = 1.0f;
+        SFDScratchStoreFadeIn(raw, info, scratch, 0.0f, step);
+        float next = step * (float)frames;
+        state->streamFade = next > 1.0f ? 1.0f : next;
+        state->switchFade = 1.0f;
+    } else if (state->streamFade < 1.0f) {
+        // 40 ms fade-in from silence on a fresh stream (new video / live room).
+        float step = 1.0f / (0.040f * sr); // per-sample increment
+        if (!(step > 0.0f)) step = 1.0f;
+        SFDScratchStoreFadeIn(raw, info, scratch, state->streamFade, step);
+        float next = state->streamFade + step * (float)frames;
+        state->streamFade = next > 1.0f ? 1.0f : next;
+        // The stream fade already covers the transition; a dry->wet crossfade
+        // afterwards would briefly replay the loud unprocessed signal.
+        state->switchFade = 1.0f;
+    } else {
+        float fadeStart = state->switchFade;
+        float fadeStep = 0.0f;
+        if (fadeStart < 1.0f) {
+            // Per-sample increment: the previous frames/(time*sr) value finished
+            // the "fade" within a couple of samples, so the first block stayed
+            // dry (loud) and then dropped to the processed level.
+            fadeStep = 1.0f / (0.005f * sr); // 5 ms dry->wet on parameter changes
+            if (!(fadeStep > 0.0f)) fadeStep = 1.0f;
+        }
+        SFDScratchStore(raw, info, scratch, fadeStart, fadeStep);
+        if (fadeStart < 1.0f) {
+            float next = fadeStart + fadeStep * (float)frames;
+            state->switchFade = next > 1.0f ? 1.0f : next;
+        }
+    }
+
+    if (params->capture) {
+        // Dump the buffer as it was actually written back to the host, i.e.
+        // after the fade / reset / store stage.  This is the audio that is
+        // really played, so an artifact introduced after the DSP (or by the
+        // write-back itself) shows up here instead of being invisible.
+        SFDScratchLoad(raw, info, scratch);
+        SFDCaptureWrite(2, params->captureTag, scratch, frames, channels);
+    }
+
+    // Remember the exact sample that left the chain for the next block blend.
+    for (UInt32 c = 0; c < channels; c++) {
+        const uint8_t *base = (const uint8_t *)raw->base[info->planar ? c : 0];
+        UInt32 index = info->planar ? (frames - 1)
+                                    : (frames - 1) * channels + c;
+        float last = SFDLoadConverted(base, index, info->kind);
+        state->lastOut[c] = isfinite(last) ? last : 0.0f;
     }
 
     *outTicks = mach_absolute_time() - started;
@@ -1836,10 +3045,34 @@ static void SFDProcessBufferInternal(AudioBufferList *ioData, UInt32 framesIn,
                                      int pathId, const void *owner,
                                      uint64_t renderKey, SFDParams *snapshot) {
     SFDState *state = gSFDState;
-    if (!state || !ioData || !snapshot || framesIn > SFD_MAX_FRAMES) {
+    if (!state || !ioData || framesIn > SFD_MAX_FRAMES) {
         return;
     }
-    if (!snapshot->enabled || snapshot->bypass) {
+    SFDEnableFlushToZero();
+    uint64_t cbNow = SFDNowNs();
+    __atomic_store((uint64_t *)&gSFDLastCallbackNs, &cbNow, __ATOMIC_RELEASE);
+    __atomic_add_fetch((uint64_t *)&gSFDTotalBlocks, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSFDSnapshotValid, snapshot != NULL ? 1 : 0, __ATOMIC_RELAXED);
+
+    int heal = __atomic_exchange_n(&gSFDSelfHealLevel, 0, __ATOMIC_ACQ_REL);
+    if (heal >= 2) {
+        // Runs on the audio thread: only plain memory writes to our own state.
+        __atomic_store_n(&gSFDActiveOwner, NULL, __ATOMIC_RELEASE);
+        memset(gSFDOwners, 0, sizeof(gSFDOwners));
+        state->lastOwner = NULL;
+        state->lastRenderKey = 0;
+        state->lastBufferPtr = NULL;
+        state->lastBufferNs = 0;
+        __atomic_store_n(&state->path, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSFDPendingReset, 1, __ATOMIC_RELEASE);
+        if (heal >= 3) {
+            state->softResetPending = 1;
+        }
+    }
+    if (!snapshot) {
+        return;
+    }
+    if (!snapshot->enabled) {
         return;
     }
     // Only the queue fill block uses 0 as "frame count unknown"; the unit and
@@ -1861,31 +3094,9 @@ static void SFDProcessBufferInternal(AudioBufferList *ioData, UInt32 framesIn,
         }
         return;
     }
-    // Only the callback owner that is actually playing gets processed.
-    if (!SFDOwnerShouldProcess(owner)) {
-        return;
-    }
-    if (__atomic_exchange_n(&gSFDPendingReset, 0, __ATOMIC_ACQ_REL)) {
-        SFDResetRuntimeState(state);
-        // A new owner may use a different path id; without clearing the old
-        // one the CAS below would reject that path forever.
-        __atomic_store_n(&state->path, 0, __ATOMIC_RELEASE);
-    }
-    // Very small blocks are cheaper to pass through than to process.  Keep
-    // this after the owner bookkeeping so tiny-block owners still count as
-    // active instead of being treated as stale.
-    if (framesIn > 0 && framesIn < 32) {
-        return;
-    }
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&state->path, &expected, pathId, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        if (expected != pathId) {
-            __atomic_add_fetch(&state->pathSkips, 1, __ATOMIC_RELAXED);
-            return; // the other Douyin path already owns the audio
-        }
-    }
-
+    // Decode the buffer format first: owner selection needs to know whether
+    // this callback is really carrying audio (a preloaded unit can keep ticking
+    // with silence while the new video is the audible one).
     SFDRawLayout raw;
     if (!SFDRawLayoutOf(ioData, &raw)) {
         __atomic_store_n(&state->formatBad, 1, __ATOMIC_RELEASE);
@@ -1907,6 +3118,90 @@ static void SFDProcessBufferInternal(AudioBufferList *ioData, UInt32 framesIn,
     if (info.frames < 32) {
         return; // too short to be worth the fixed cost
     }
+    // Never write a buffer that is shorter than the frame count we were told:
+    // an overlong frame count used to write past the end, corrupting whatever
+    // followed and producing intermittent crackle.
+    UInt32 bps = SFDBytesPerSample(info.kind);
+    UInt32 need = info.frames * bps;
+    if (!info.planar) {
+        need *= info.channels;
+    }
+    for (UInt32 c = 0; c < (info.planar ? info.channels : 1); c++) {
+        if (raw.bytes[c] < need) {
+            __atomic_store_n(&state->formatBad, 1, __ATOMIC_RELEASE);
+            static int logged;
+            if (!logged) {
+                logged = 1;
+                SFLog(@"dsp short buffer bytes=%u need=%u fmt=%d ch=%u",
+                      (unsigned)raw.bytes[c], (unsigned)need, info.kind,
+                      (unsigned)info.channels);
+            }
+            return; // pass through untouched
+        }
+    }
+    float *probe[SFD_MAX_CHANNELS] = {0};
+    for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
+        probe[c] = state->convertScratch[c];
+    }
+    SFDScratchLoad(&raw, &info, probe);
+    float signalPeak = SFDMeasurePeak(probe, info.frames, info.channels, 1);
+
+    // Only the callback owner that is actually playing drives the shared DSP.
+    if (!SFDOwnerShouldProcess(owner, signalPeak)) {
+        // Track how many of these skipped blocks still carry audible audio:
+        // those are passed through dry and are the suspected source of the
+        // video -> 图文 "harsh" edge.  Also dump them so the dry content can
+        // be inspected directly.
+        if (signalPeak > 0.02f) {
+            __atomic_add_fetch(&gSFDSkippedAudible, 1, __ATOMIC_RELAXED);
+            // v5.67: no dry passthrough attenuation.  The v5.66 fade never
+            // fired on the 图文 switch that matters (log: dry=0) and only
+            // modulated clean video switches — pure downside, removed.
+            if (snapshot->capture) {
+                SFDCaptureWrite(3, snapshot->captureTag, probe, info.frames,
+                                info.channels);
+            }
+        }
+        return;
+    }
+    if (__atomic_exchange_n(&gSFDPendingReset, 0, __ATOMIC_ACQ_REL)) {
+        BOOL continuous = signalPeak > 0.02f && state->streamFade >= 1.0f;
+        state->softResetPending = continuous ? 0 : 1;
+        // v5.68 — THE REAL FIX.  The two playback units (VEAudioUnit fmt=1
+        // and the 图文 AudioQueue fmt=5) MIX inside the system mixer; they
+        // are NOT two segments of one channel.  The old boundary blend
+        // matched the entering stream's first samples to state->lastOut —
+        // the OLD stream's tail sample, a random waveform point.  In the
+        // mixer model that fabricates a DC-offset slope on the new stream's
+        // opening (lastOut can be 0.4 while the BGM truly starts near zero),
+        // and the runtime log proves it: step=0.47 (v5.66), 0.55 (v5.67) —
+        // the blend IS the "呲".  The entering stream must simply fade in
+        // from silence: the old unit's dry tail decays on its own while the
+        // new stream ramps up, so the MIX rises smoothly with no fabricated
+        // offset and no level pop (a pure multiplicative ramp can never
+        // click).  Same-stream onset/stop blends (SFDProcessBuffer 2932/2937)
+        // are kept — those ARE genuine one-channel continuations.
+        state->handoffBlend = 0;
+        if (continuous) {
+            state->streamFade = 0.0f; // ~40 ms fade-in via the existing branch
+        }
+        SFLog(@"dsp switch fmt=%d ch=%u peak=%.3f cont=%d",
+              (int)info.kind, (unsigned)info.channels, signalPeak,
+              continuous ? 1 : 0);
+        // A new owner may use a different path id; without clearing the old
+        // one the CAS below would reject that path forever.
+        __atomic_store_n(&state->path, 0, __ATOMIC_RELEASE);
+        state->switchFade = 1.0f;
+    }
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&state->path, &expected, pathId, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (expected != pathId) {
+            __atomic_add_fetch(&state->pathSkips, 1, __ATOMIC_RELAXED);
+            return; // the other Douyin path already owns the audio
+        }
+    }
+
     __atomic_store_n(&state->formatBad, 0, __ATOMIC_RELEASE);
     state->detectedKind = info.kind;
     state->detectedChannels = info.channels;
@@ -1949,10 +3244,11 @@ static void SFDProcessBufferInternal(AudioBufferList *ioData, UInt32 framesIn,
         SFDConfigureFormat(state, state->reportedSampleRate, info.channels,
                            info.planar);
         state->lastKind = info.kind;
-        SFDResetRuntimeState(state);
+        state->softResetPending = 1;
+        state->handoffBlend = 1;
     }
     if (!SFDStateHealthy(state)) {
-        SFDResetRuntimeState(state);
+        state->softResetPending = 1;
     }
 
     uint64_t ticks = 0;
@@ -1960,7 +3256,7 @@ static void SFDProcessBufferInternal(AudioBufferList *ioData, UInt32 framesIn,
     SFDProcessResult result = SFDProcessDetected(state, &raw, &info, snapshot,
                                                  &ticks, &peak);
     if (result == SFDProcessAborted) {
-        SFDResetRuntimeState(state);
+        state->softResetPending = 1;
         return;
     }
     __atomic_add_fetch(&gSFAppliedFrames, info.frames, __ATOMIC_RELAXED);
@@ -1989,11 +3285,26 @@ static void SFDProcessBufferInternal(AudioBufferList *ioData, UInt32 framesIn,
     }
 
     if (seconds > 0.05) {
-        __atomic_store_n(&state->permanent, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&state->realtimeOn, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&state->reason, 2, __ATOMIC_RELEASE);
+        // One slow block (layout/CPU spike while scrolling) must not disable
+        // the effect forever; require three consecutive stalls instead.
+        uint64_t nowNs = SFDNowNs();
+        uint64_t first = __atomic_load_n(&state->stallFirstNs, __ATOMIC_RELAXED);
+        if (first == 0 || nowNs - first > 10000000000ull) {
+            __atomic_store_n(&state->stallFirstNs, nowNs, __ATOMIC_RELAXED);
+            __atomic_store_n(&state->stallStrikes, 1, __ATOMIC_RELAXED);
+        } else {
+            int strikes = __atomic_add_fetch(&state->stallStrikes, 1,
+                                             __ATOMIC_RELAXED);
+            if (strikes >= 3) {
+                __atomic_store_n(&state->permanent, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&state->realtimeOn, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&state->reason, 2, __ATOMIC_RELEASE);
+            }
+        }
         return;
     }
+    __atomic_store_n(&state->stallStrikes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&state->stallFirstNs, 0, __ATOMIC_RELAXED);
 
     SFDNoteTransient(state, peak);
     if (slot && peak > 1e-4f) {
@@ -2009,7 +3320,7 @@ static void SFDProcessBufferInternal(AudioBufferList *ioData, UInt32 framesIn,
             __atomic_store_n(&state->reason, 1, __ATOMIC_RELEASE);
             return;
         }
-        SFDResetRuntimeState(state);
+        state->softResetPending = 1;
     }
 
     if (grayAtStart) {
@@ -2048,8 +3359,6 @@ static void SFDProcessQueueBuffer(AudioBufferList *ioData, const void *owner) {
 @interface SFDouyinProcessor ()
 + (void)trackInstance:(id)instance;
 + (void)patchInstance:(id)instance;
-+ (NSString *)formatText;
-+ (NSString *)performanceText;
 @end
 
 typedef BOOL (^SFDUnitBlock)(AudioBufferList *ioData, UInt32 inNumberFrames, CMTime time);
@@ -2565,13 +3874,28 @@ BOOL SFDouyinIsActive(void) {
     if (!state) {
         return NO;
     }
+    if (__atomic_load_n(&state->permanent, __ATOMIC_ACQUIRE)) {
+        return NO;
+    }
+    // A callback in the last 300 ms is proof the unit path is carrying audio
+    // even before `realtimeOn` flips. Without this the AudioQueue / AVPlayer
+    // fallbacks processed the same buffers a second time (EQ, reverb and the
+    // limiter applied twice), which is heard as a harsh, buzzy edge.
+    uint64_t last = __atomic_load_n(&gSFDLastCallbackNs, __ATOMIC_ACQUIRE);
+    if (last != 0 && SFDNowNs() - last < 300000000ull) {
+        return YES;
+    }
     return __atomic_load_n(&state->path, __ATOMIC_ACQUIRE) != 0 &&
-           __atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE) != 0 &&
-           !__atomic_load_n(&state->permanent, __ATOMIC_ACQUIRE);
+           __atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE) != 0;
 }
 
 void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
                            void *owner, uint64_t renderKey) {
+    if (!SFDCurrentSnapshot()) {
+        // First callback reached the DSP before the main-thread publish:
+        // ask the settings pump to push the saved parameters.
+        SFDRequestSettingsApply();
+    }
     SFDProcessBuffer(ioData, frames, pathId, owner, renderKey);
 }
 
@@ -2802,11 +4126,19 @@ void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
     if (!state) {
         return;
     }
-    state->delayCapacity = (UInt32)(SFD_SAMPLE_RATE * 2.0f);
     // 12 ms at 192 kHz covers the Haas range for every supported rate.
     state->spatialCapacity = 2400;
+    // 24.1 ms at 192 kHz covers every early-reflection tap.
+    state->tbErCapacity = 4800;
+    // 80 ms at 192 kHz covers the full wet pre-delay range.
+    state->reverbPreCapacity = 15360;
+    // 5 ms at 192 kHz covers the channel alignment range.
+    state->alignCapacity = 960;
     for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
         state->spatialBuffer[c] = calloc(state->spatialCapacity, sizeof(float));
+        state->tbErBuffer[c] = calloc(state->tbErCapacity, sizeof(float));
+        state->reverbPreBuffer[c] = calloc(state->reverbPreCapacity, sizeof(float));
+        state->alignBuffer[c] = calloc(state->alignCapacity, sizeof(float));
     }
     static const float combMs[SFD_MAX_CHANNELS][SFD_COMB] = {
         {29.7f, 37.1f, 41.1f, 43.7f}, {32.2f, 39.6f, 44.0f, 46.9f},
@@ -2819,7 +4151,6 @@ void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
         {5.0f, 1.7f}, {5.3f, 1.9f}, {5.0f, 1.7f}, {5.3f, 1.9f}
     };
     for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
-        state->delayBuffer[c] = calloc(state->delayCapacity, sizeof(float));
         for (int k = 0; k < SFD_COMB; k++) {
             UInt32 length = (UInt32)(combMs[c][k] * SFD_SAMPLE_RATE / 1000.0f);
             if (length < 1) length = 1;
@@ -2846,22 +4177,88 @@ void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
 
     SFDParams params;
     memset(&params, 0, sizeof(params));
-    BOOL eqEnabled = [settings effectiveEQEnabled];
-    params.eqGain = eqEnabled ? powf(10.0f, [settings effectiveEQGlobalGain] / 20.0f) : 1.0f;
-    BOOL eqBandsActive = NO;
-    for (NSUInteger i = 0; i < SFD_EQ_BANDS; i++) {
-        float gainDb = eqEnabled ? [settings effectiveEQGainAtIndex:i] : 0.0f;
-        if (fabsf(gainDb) >= 0.01f) {
-            eqBandsActive = YES;
+
+    // Headroom trim (auto or user) precedes the EQ boost.
+    float preGainDb = [settings effectiveEQGlobalGain];
+    params.preGain = powf(10.0f, preGainDb / 20.0f);
+    params.preGainActive = fabsf(params.preGain - 1.0f) > 1e-4f ? 1 : 0;
+
+    // Tesla 10-band EQ: 32 Hz - 16 kHz, per-band Q / frequency trim / type.
+    float teslaGains[SF_TESLA_BAND_COUNT] = {0};
+    [settings getTeslaEQBands:teslaGains];
+    BOOL teslaBandsActive = NO;
+    for (NSUInteger i = 0; i < SF_TESLA_BAND_COUNT; i++) {
+        if (fabsf(teslaGains[i]) >= 0.01f) {
+            teslaBandsActive = YES;
         }
-        SFDComputePeaking(SFD_SAMPLE_RATE, kSFEQBandFrequencies[i], gainDb,
-                          0.667f, &params.eq[i]);
+        float q = SFDClamp([settings teslaQAtIndex:i], 0.3f, 8.0f);
+        float freq = kSFDTeslaBandFrequencies[i] *
+                     SFDClamp([settings teslaFrequencyFactorAtIndex:i], 0.794f, 1.26f);
+        int type = (int)[settings teslaFilterTypeAtIndex:i];
+        if (type < SFDEqPeaking || type > SFDEqHighShelf) {
+            type = SFDEqPeaking;
+        }
+        SFDComputeBiquad(SFD_SAMPLE_RATE, type, freq, teslaGains[i], q,
+                         &params.teslaEq[i]);
+        params.teslaEqGain[i] = teslaGains[i];
+        params.teslaEqQ[i] = q;
+        params.teslaEqFreq[i] = freq;
+        params.teslaEqType[i] = type;
     }
-    params.eqBandsActive = eqBandsActive ? 1 : 0;
-    params.eqGainActive = fabsf(params.eqGain - 1.0f) > 1e-4f ? 1 : 0;
-    // A flat EQ with unity gain is a no-op; skipping it saves ten biquads per
-    // sample without changing the sound at all.
-    params.eqEnabled = (params.eqBandsActive || params.eqGainActive) ? 1 : 0;
+    params.teslaBandsActive = teslaBandsActive ? 1 : 0;
+    params.teslaEnabled = settings.teslaEnabled ? 1 : 0;
+    BOOL cabinOn = YES;
+
+    // Preset engine modules.
+    params.tbEarly = SFDClamp(settings.teslaEarlyReflection, 0.0f, 1.0f);
+    params.tbVirtualBass = SFDClamp(settings.teslaVirtualBass, 0.0f, 1.0f);
+    params.tbHRTF = SFDClamp(settings.teslaHRTF, 0.0f, 1.0f);
+    params.tbCompRatio = SFDClamp(settings.teslaCompRatio, 1.0f, 8.0f);
+    params.tbCompThreshold =
+        powf(10.0f, SFDClamp(settings.teslaCompThresholdDb, -40.0f, 0.0f) / 20.0f);
+    params.tbCompAttackMs = SFDClamp(settings.teslaCompAttackMs, 0.1f, 100.0f);
+    params.tbCompReleaseMs = SFDClamp(settings.teslaCompReleaseMs, 5.0f, 2000.0f);
+    params.tbCompMakeup =
+        powf(10.0f, SFDClamp(settings.teslaCompMakeupDb, 0.0f, 18.0f) / 20.0f);
+    params.tbCompKneeDb = SFDClamp(settings.teslaCompKneeDb, 0.0f, 24.0f);
+
+    // P1 dynamic processing.
+    params.gateThreshold =
+        powf(10.0f, SFDClamp(settings.teslaGateThresholdDb, -80.0f, -20.0f) / 20.0f);
+    params.gateAttackMs = SFDClamp(settings.teslaGateAttackMs, 0.5f, 50.0f);
+    params.gateReleaseMs = SFDClamp(settings.teslaGateReleaseMs, 20.0f, 1000.0f);
+    params.deEsserAmount = SFDClamp(settings.teslaDeEsserAmount, 0.0f, 1.0f);
+    params.deEsserActive =
+        (settings.teslaEnabled && cabinOn && params.deEsserAmount > 0.01f) ? 1 : 0;
+    params.loudnessActive =
+        (settings.teslaEnabled && cabinOn && settings.teslaLoudnessEnabled) ? 1 : 0;
+    params.loudnessTargetLufs =
+        SFDClamp(settings.teslaLoudnessTargetLufs, -30.0f, -9.0f);
+    params.mbActive =
+        (settings.teslaEnabled && cabinOn && settings.teslaMultibandEnabled) ? 1 : 0;
+    params.mbLowTh =
+        powf(10.0f, SFDClamp(settings.teslaLowThresholdDb, -40.0f, 0.0f) / 20.0f);
+    params.mbLowRatio = SFDClamp(settings.teslaLowRatio, 1.0f, 8.0f);
+    params.mbMidTh =
+        powf(10.0f, SFDClamp(settings.teslaMidThresholdDb, -40.0f, 0.0f) / 20.0f);
+    params.mbMidRatio = SFDClamp(settings.teslaMidRatio, 1.0f, 8.0f);
+    params.mbHighTh =
+        powf(10.0f, SFDClamp(settings.teslaHighThresholdDb, -40.0f, 0.0f) / 20.0f);
+    params.mbHighRatio = SFDClamp(settings.teslaHighRatio, 1.0f, 8.0f);
+    params.phaseInvertL =
+        (settings.teslaEnabled && cabinOn && settings.teslaPhaseInvertL) ? 1 : 0;
+    params.phaseInvertR =
+        (settings.teslaEnabled && cabinOn && settings.teslaPhaseInvertR) ? 1 : 0;
+    params.delayLMs = cabinOn ? SFDClamp(settings.teslaDelayLMs, 0.0f, 5.0f) : 0.0f;
+    params.delayRMs = cabinOn ? SFDClamp(settings.teslaDelayRMs, 0.0f, 5.0f) : 0.0f;
+    params.msBalance = cabinOn
+        ? SFDClamp(settings.teslaMidSideBalance, -1.0f, 1.0f) : 0.0f;
+    params.tbLimiterHard = settings.teslaLimiterHard ? 1 : 0;
+    params.tbLimiterCeiling =
+        powf(10.0f, SFDClamp(settings.teslaLimiterCeilingDb, -20.0f, 0.0f) / 20.0f);
+    BOOL tbAny = params.tbEarly > 0.001f || params.tbVirtualBass > 0.001f ||
+                 params.tbHRTF > 0.001f || params.tbCompRatio > 1.01f;
+    params.tbEnabled = (settings.teslaEnabled && cabinOn && tbAny) ? 1 : 0;
 
     float reverbValues[6] = {0};
     BOOL reverbEnabled = NO;
@@ -2870,6 +4267,10 @@ void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
     params.reverbWet = reverbEnabled
         ? SFDClamp(reverbValues[0] / 100.0f, 0.0f, 1.0f) : 0.0f;
     params.reverbGain = powf(10.0f, reverbValues[1] / 20.0f);
+    params.reverbPreDelayMs = SFDClamp(settings.teslaReverbPreDelayMs, 0.0f, 80.0f);
+    params.reverbDamping = SFDClamp(settings.teslaReverbDamping, 0.0f, 1.0f);
+    params.reverbDiffusion = SFDClamp(settings.teslaReverbDiffusion, 0.0f, 1.0f);
+    params.reverbWidth = SFDClamp(settings.teslaReverbWidth, 0.0f, 1.0f);
     float decay = SFDClamp((reverbValues[4] + reverbValues[5]) * 0.5f, 0.05f, 20.0f);
     for (UInt32 c = 0; c < SFD_MAX_CHANNELS; c++) {
         for (int k = 0; k < SFD_COMB; k++) {
@@ -2879,51 +4280,51 @@ void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
         }
     }
 
-    float delayValues[4] = {0};
-    BOOL delayEnabled = NO;
-    [settings getEffectiveDelayValues:delayValues enabled:&delayEnabled];
-    params.delayEnabled = delayEnabled ? 1 : 0;
-    params.delayWet = delayEnabled
-        ? SFDClamp(delayValues[0] / 100.0f, 0.0f, 1.0f) : 0.0f;
-    params.delayTime = SFDClamp(delayValues[1], 0.0f, 2.0f);
-    params.delayFeedback = SFDClamp(delayValues[2] / 100.0f, -0.95f, 0.95f);
-    float cutoff = SFDClamp(delayValues[3], 10.0f, SFD_SAMPLE_RATE * 0.49f);
-    params.delayLPAlpha = SFDClamp(
-        expf(-2.0f * (float)M_PI * cutoff / SFD_SAMPLE_RATE), 0.0f, 0.9999f);
-
     float balance = [settings effectiveBalance];
     params.balanceL = balance > 0.0f ? 1.0f - balance : 1.0f;
     params.balanceR = balance < 0.0f ? 1.0f + balance : 1.0f;
 
-    params.spatialWidth = SFDClamp(settings.teslaSpatialWidth, 0.0f, 1.0f);
+    float expand = settings.teslaStereoExpandEnabled ? 0.35f : 0.0f;
+    params.spatialWidth = SFDClamp(settings.teslaSpatialWidth + expand,
+                                   0.0f, 1.0f);
     params.spatialCross = SFDClamp(settings.teslaCrossfeed, 0.0f, 0.35f);
     params.spatialHaasMs = SFDClamp(settings.teslaHaasMs, 0.0f, 12.0f);
-    params.spatialEnabled = (settings.teslaEnabled &&
+    params.spatialEnabled = (settings.teslaEnabled && cabinOn &&
         (params.spatialWidth > 0.001f || params.spatialCross > 0.001f ||
          params.spatialHaasMs > 0.01f)) ? 1 : 0;
 
-    params.maxEnabled = settings.maxEnabled ? 1 : 0;
-    if (params.maxEnabled) {
-        SFMaxDSPBuild(&params.maxParams, SFD_SAMPLE_RATE,
-                      settings.maxSub, settings.maxBass, settings.maxPresence,
-                      settings.maxAir, settings.maxExciter, settings.maxWidth,
-                      settings.maxThreshold, settings.maxRatio, settings.maxAttack,
-                      settings.maxRelease, settings.maxOutput,
-                      settings.maxCompressor ? 1 : 0);
-    } else {
-        memset(&params.maxParams, 0, sizeof(params.maxParams));
-    }
-    // The end-of-chain limiter is independent of the 最强音效 section so that
-    // "EQ + limiter only" is a real minimal chain for long-run comparison.
-    params.maxLimiter = settings.maxLimiter ? 1 : 0;
-    // Use the *effective* EQ flag: a flat EQ with unity gain is a no-op and
-    // must not keep the whole realtime chain awake.
-    params.anyEffect = (params.eqEnabled || reverbEnabled || delayEnabled ||
-                        fabsf(balance) > 0.001f || params.maxEnabled ||
-                        params.spatialEnabled) ? 1 : 0;
-    params.enabled = (settings.applyToPlayback && params.anyEffect &&
+    BOOL alignmentActive = params.phaseInvertL || params.phaseInvertR ||
+        params.delayLMs > 0.001f || params.delayRMs > 0.001f ||
+        fabsf(params.msBalance) > 0.001f;
+    params.anyEffect = (settings.teslaEnabled &&
+        (params.teslaBandsActive || params.preGainActive || params.tbEnabled ||
+         reverbEnabled || params.spatialEnabled ||
+         fabsf(balance) > 0.001f || params.mbActive || params.deEsserActive ||
+         params.loudnessActive || alignmentActive)) ? 1 : 0;
+    params.enabled = (settings.applyToPlayback && settings.diagnosticMode != 1 &&
+                      params.anyEffect &&
                       !__atomic_load_n(&state->permanent, __ATOMIC_ACQUIRE)) ? 1 : 0;
-    params.bypass = settings.processingBypass ? 1 : 0;
+    params.minimalMode = (settings.diagnosticMode == 2) ? 1
+                       : (settings.diagnosticMode == 3) ? 2 : 0;
+    // Capture in every processed diagnostic mode so 精简 / 仅限幅 / 完整 can be
+    // compared on the same passage.
+    params.captureTag = (settings.diagnosticMode >= 2 && settings.diagnosticMode <= 4)
+        ? (int)settings.diagnosticMode : 0;
+    params.capture = params.captureTag ? 1 : 0;
+    static NSInteger loggedMode = -1;
+    static int loggedCabin = -1, loggedAdv = -1, loggedAny = -1;
+    if (loggedMode != settings.diagnosticMode ||
+        loggedCabin != settings.cabinEnabled ||
+        loggedAdv != settings.advancedEQEnabled ||
+        loggedAny != params.anyEffect) {
+        loggedMode = settings.diagnosticMode;
+        loggedCabin = settings.cabinEnabled;
+        loggedAdv = settings.advancedEQEnabled;
+        loggedAny = params.anyEffect;
+        SFLog(@"settings mode=%ld cabin=%d adv=%d anyEffect=%d enabled=%d",
+              (long)settings.diagnosticMode, settings.cabinEnabled,
+              settings.advancedEQEnabled, params.anyEffect, params.enabled);
+    }
 
     // Publish a fully built immutable snapshot; the audio thread only ever
     // reads the pointer it loaded.  The previous one is freed later.  If the
@@ -2948,7 +4349,6 @@ void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
 
     BOOL on = params.enabled != 0;
     BOOL previous = __atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE) != 0;
-    __atomic_store_n(&state->bypass, params.bypass, __ATOMIC_RELEASE);
     __atomic_store_n(&state->realtimeOn, on ? 1 : 0, __ATOMIC_RELEASE);
     if (on && !previous) {
         // ~1 s worth of frames at 48 kHz (ASBD is not exposed by these setters),
@@ -2960,193 +4360,16 @@ void SFDDSPProcessExternal(AudioBufferList *ioData, UInt32 frames, int pathId,
     } else if (!on) {
         __atomic_store_n(&state->grayActive, 0, __ATOMIC_RELEASE);
     }
-    // The bypass skips every callback, so keep the gray label from sticking.
-    if (__atomic_load_n(&state->bypass, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&state->grayActive, 0, __ATOMIC_RELEASE);
-    }
 }
 
 + (BOOL)isActive {
     return SFDouyinIsActive();
 }
 
-static NSString *SFDDiagSuffix(void) {
-    int found = (gSFDUnitClassFound || gSFDQueueClassFound) ? 1 : 0;
-    int methods = __atomic_load_n(&gSFDMethodsWrapped, __ATOMIC_ACQUIRE);
-    int instances = __atomic_load_n(&gSFDInstanceCount, __ATOMIC_ACQUIRE);
-    uint64_t calls = __atomic_load_n(&gSFDWrapperCalls, __ATOMIC_ACQUIRE);
-    return [NSString stringWithFormat:@" 类=%@ 方法=%d 实例=%d 回调=%llu AU=命中%llu",
-            found ? @"有" : @"无", methods, instances,
-            (unsigned long long)calls,
-            (unsigned long long)[SFAudioUnitProcessor hitCount]];
-}
-
-+ (NSString *)formatText {
-    SFDState *state = gSFDState;
-    if (!state) {
-        return @"未知(已直通)";
-    }
-    if (__atomic_load_n(&state->bypass, __ATOMIC_ACQUIRE)) {
-        return @"旁路(未处理)";
-    }
-    if (!__atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE)) {
-        return @"未知(已直通)";
-    }
-    int kind = state->detectedKind;
-    if (kind == SFDFmtUnknown) {
-        return @"未知(已直通)";
-    }
-    NSString *name = [NSString stringWithUTF8String:SFDFmtName(kind)] ?: @"?";
-    return [NSString stringWithFormat:@"%@ %uch %@ %u帧", name,
-            (unsigned)state->detectedChannels,
-            state->detectedPlanar ? @"分离" : @"交错",
-            (unsigned)state->detectedFrames];
-}
-
-+ (NSString *)performanceText {
-    SFDState *state = gSFDState;
-    if (!state) {
-        return @"耗时=0.00ms(0%) 模式=完整 瞬态=0 自动隔离=无";
-    }
-    float ms = state->perfLastMs;
-    if (!isfinite(ms) || ms < 0.0f) ms = 0.0f;
-    float pct = state->perfRatioEma * 100.0f;
-    if (!isfinite(pct) || pct < 0.0f) pct = 0.0f;
-    NSString *mode = @"完整";
-    if (state->perfLevel == 1) mode = @"轻量";
-    else if (state->perfLevel >= 2) mode = @"EQ";
-    int transients = __atomic_load_n(&state->transientEvents, __ATOMIC_ACQUIRE);
-    NSString *isolation = @"无";
-    if (state->isolationStage == 1) isolation = @"混响";
-    else if (state->isolationStage == 2) isolation = @"延迟";
-    else if (state->isolationStage >= 3) isolation = @"谐波";
-    return [NSString stringWithFormat:
-            @"耗时=%.2fms(%.0f%%) 模式=%@ 瞬态=%d 自动隔离=%@",
-            ms, pct, mode, transients, isolation];
-}
-
-+ (NSString *)diagnosticsText {
-    SFDState *state = gSFDState;
-    if (!state) {
-        return @"格式=未知(已直通) 峰值=0.00 限幅=1.00x 重复=0";
-    }
-    int duplicates = __atomic_load_n(&state->pathSkips, __ATOMIC_ACQUIRE) +
-                     __atomic_load_n(&gSFDDuplicateSkips, __ATOMIC_ACQUIRE) +
-                     (int)[SFAudioUnitProcessor duplicateSkipCount];
-    float peak = state->lastPeak;
-    float gain = state->limiterGain;
-    float inRms = state->inRms;
-    float outRms = state->outRms;
-    float autoGain = state->autoGain;
-    if (!isfinite(peak)) peak = 0.0f;
-    if (!isfinite(gain) || gain <= 0.0f) gain = 1.0f;
-    if (!isfinite(inRms) || inRms < 0.0f) inRms = 0.0f;
-    if (!isfinite(outRms) || outRms < 0.0f) outRms = 0.0f;
-    if (!isfinite(autoGain) || autoGain <= 0.0f || autoGain > 1.0f) autoGain = 1.0f;
-    NSString *prefix = __atomic_load_n(&state->bypass, __ATOMIC_ACQUIRE)
-        ? @"旁路=开 " : @"";
-    return [NSString stringWithFormat:
-            @"%@格式=%@ 入=%.3f 出=%.3f 自动增益=%.2f 峰值=%.2f 限幅=%.2fx 重复=%d",
-            prefix, [self formatText], inRms, outRms, autoGain, peak, gain,
-            duplicates];
-}
-
-+ (nullable NSString *)statusText {
-    if (!__atomic_load_n(&gSFDHasClasses, __ATOMIC_ACQUIRE)) {
-        return nil;
-    }
-    NSString *diag = SFDDiagSuffix();
-    int methods = __atomic_load_n(&gSFDMethodsWrapped, __ATOMIC_ACQUIRE);
-    int wrapped = __atomic_load_n(&gSFDWrappedBlocks, __ATOMIC_ACQUIRE);
-    SFDState *state = gSFDState;
-    if (!state) {
-        if (methods == 0 && wrapped == 0) {
-            return [@"直通：抖音未找到块设置方法" stringByAppendingString:diag];
-        }
-        if (wrapped > 0) {
-            return [@"直通：抖音块已包装但无回调" stringByAppendingString:diag];
-        }
-        return [@"直通：抖音" stringByAppendingString:diag];
-    }
-    if (__atomic_load_n(&state->permanent, __ATOMIC_ACQUIRE)) {
-        return [@"已停用：抖音回调异常" stringByAppendingString:diag];
-    }
-    static int lastLoggedEvents = 0;
-    int events = __atomic_load_n(&state->selfCheckEvents, __ATOMIC_ACQUIRE);
-    if (events != lastLoggedEvents) {
-        lastLoggedEvents = events;
-        float ratio = state->outRms / (state->inRms + 1e-9f);
-        SFLog(@"Douyin self-check reset #%d reason=%d ratio=%.2f",
-              events, state->selfCheckReason, (double)ratio);
-    }
-    static int lastGuardEvents = 0;
-    int guardEvents = __atomic_load_n(&state->effectGuardEvents, __ATOMIC_ACQUIRE);
-    if (guardEvents != lastGuardEvents) {
-        lastGuardEvents = guardEvents;
-        SFLog(@"Douyin effect guard #%d effect=%d reverb=%.2f delay=%.2f max=%.2f",
-              guardEvents, state->effectGuardReason,
-              (double)state->reverbWetScale, (double)state->delayWetScale,
-              (double)state->maxWetScale);
-    }
-    static int lastPerfEvents = 0;
-    int perfEvents = __atomic_load_n(&state->perfEvents, __ATOMIC_ACQUIRE);
-    if (perfEvents != lastPerfEvents) {
-        lastPerfEvents = perfEvents;
-        SFLog(@"Douyin perf governor #%d level=%d time=%.2fms(%.0f%%)",
-              perfEvents, state->perfLevel, (double)state->perfLastMs,
-              (double)(state->perfRatioEma * 100.0f));
-    }
-    static int lastIsolationEvents = 0;
-    int isolationEvents = __atomic_load_n(&state->isolationEvents, __ATOMIC_ACQUIRE);
-    if (isolationEvents != lastIsolationEvents) {
-        lastIsolationEvents = isolationEvents;
-        SFLog(@"Douyin isolation #%d stage=%d transients=%d autoGain=%.2f",
-              isolationEvents, state->isolationStage,
-              __atomic_load_n(&state->transientEvents, __ATOMIC_ACQUIRE),
-              (double)state->autoGain);
-    }
-    if (__atomic_load_n(&state->bypass, __ATOMIC_ACQUIRE)) {
-        return [@"直通：处理旁路已开" stringByAppendingString:diag];
-    }
-    SFDEndGrayIfDue(state);
-    if (__atomic_load_n(&state->grayActive, __ATOMIC_ACQUIRE)) {
-        uint64_t start = __atomic_load_n(&state->grayStartNs, __ATOMIC_ACQUIRE);
-        double elapsed = start != 0
-            ? (double)(SFDNowNs() - start) / 1000000000.0 : 0.0;
-        double progress = elapsed;
-        if (progress < 0.0) progress = 0.0;
-        if (progress > 1.0) progress = 1.0;
-        return [[NSString stringWithFormat:@"直通：抖音灰度自检中 %.1f/1.0s", progress]
-                stringByAppendingString:diag];
-    }
-    int path = __atomic_load_n(&state->path, __ATOMIC_ACQUIRE);
-    if (path == 0) {
-        uint64_t calls = __atomic_load_n(&gSFDWrapperCalls, __ATOMIC_ACQUIRE);
-        if (calls > 0 &&
-            !__atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE)) {
-            return [@"直通：抖音（未启用效果）" stringByAppendingString:diag];
-        }
-        if (methods == 0 && wrapped == 0) {
-            return [@"直通：抖音未找到块设置方法" stringByAppendingString:diag];
-        }
-        if (wrapped > 0) {
-            return [@"直通：抖音块已包装但无回调" stringByAppendingString:diag];
-        }
-        return [@"直通：抖音" stringByAppendingString:diag];
-    }
-    if (path >= 3) {
-        // AudioUnit callback / render fallback: reported by SFAudioUnitProcessor.
-        return nil;
-    }
-    if (__atomic_load_n(&state->formatBad, __ATOMIC_ACQUIRE)) {
-        return [@"直通：抖音格式不支持" stringByAppendingString:diag];
-    }
-    if (!__atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE)) {
-        return [@"直通：抖音播放器（无已启用效果）" stringByAppendingString:diag];
-    }
-    NSString *base = path == 1 ? @"打开：抖音播放器接管（AudioUnit）"
-                               : @"打开：抖音播放器接管（AudioQueue）";
-    return [base stringByAppendingString:diag];
-}
-
 @end
+
+void SFDForceReinstallHooks(void) {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [SFDouyinProcessor installAttempt:0];
+    });
+}

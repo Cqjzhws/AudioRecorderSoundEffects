@@ -19,7 +19,10 @@
 #import "SFDouyinProcessor.h"
 #import "SFAudioUnitProcessor.h"
 #import "SFAwemePlusLoader.h"
-#import "SFDownloadHostTracker.h"
+#import "SFEffectChain.h"
+#import "SFEffectSettings.h"
+#import "SFMeterHUD.h"
+#import "SFLicense.h"
 #import "SFLog.h"
 
 @interface AVAudioEngine (SFInjection)
@@ -176,12 +179,152 @@ static void SFAwemePlusLoadPlugin(void) {
     SFLog(@"AwemePlus not found (%lu candidates)", (unsigned long)paths.count);
 }
 
+static NSTimer *gSFSettingsPump;
+
+// Self-check state (main thread only).
+static uint64_t sSelfLastProcessed;
+static int sSelfBadChecks;
+static int sSelfLevel;
+static int sSelfEqualStreak;
+
+static uint64_t SFSelfNowNs(void) {
+    return (uint64_t)([NSDate timeIntervalSinceReferenceDate] * 1000000000.0);
+}
+
+// Runs every 0.5 s even with the panel closed.  Escalates one level at a time
+// and only after two consecutive bad checks, so a single hiccup cannot cause
+// repeated republishing or hook reinstalls.
+static void SFSelfCheckTick(void) {
+    SFEffectSettings *settings = [SFEffectSettings sharedSettings];
+    if (!settings.applyToPlayback || !settings.teslaEnabled ||
+        ![settings effectiveEQEnabled]) {
+        sSelfBadChecks = 0;
+        sSelfLevel = 0;
+        sSelfEqualStreak = 0;
+        return;
+    }
+    SFDTelemetry t;
+    if (!SFDReadTelemetry(&t)) {
+        return;
+    }
+    uint64_t now = SFSelfNowNs();
+    if (t.lastCallbackNs == 0 || now - t.lastCallbackNs > 1000000000ull) {
+        // No audio callbacks at all: nothing to repair.
+        sSelfBadChecks = 0;
+        sSelfLevel = 0;
+        sSelfEqualStreak = 0;
+        sSelfLastProcessed = t.processedBlocks;
+        return;
+    }
+    BOOL grew = t.processedBlocks > sSelfLastProcessed;
+    sSelfLastProcessed = t.processedBlocks;
+    BOOL flat = t.inPeak > 0.01f &&
+                fabsf(t.outPeak - t.inPeak) <= fmaxf(0.005f, t.inPeak * 0.02f);
+    sSelfEqualStreak = flat ? sSelfEqualStreak + 1 : 0;
+    BOOL bad = (t.snapshotValid == 0) || !grew || (sSelfEqualStreak >= 2);
+    if (!bad) {
+        sSelfBadChecks = 0;
+        sSelfLevel = 0;
+        return;
+    }
+    sSelfBadChecks++;
+    if (sSelfBadChecks < 2 || sSelfLevel >= 3) {
+        return;
+    }
+    sSelfLevel++;
+    if (sSelfLevel == 1) {
+        [SFEffectChain applyAllSettings];
+    } else if (sSelfLevel == 2) {
+        [SFEffectChain applyAllSettings];
+        SFDSelfHealRequest(2);
+    } else {
+        [SFEffectChain applyAllSettings];
+        SFDSelfHealRequest(3);
+        SFDForceReinstallHooks();
+    }
+    SFDMarkRepair();
+    SFLog(@"self-check repair level=%d inPeak=%.3f outPeak=%.3f blocks=%llu processed=%llu snapshot=%d",
+          sSelfLevel, t.inPeak, t.outPeak,
+          (unsigned long long)t.totalBlocks,
+          (unsigned long long)t.processedBlocks, t.snapshotValid);
+}
+
+// Periodic (main-thread) diagnostics: tells us whether the Douyin DSP path is
+// processing or being skipped, and why, without logging from the audio thread.
+static void SFDLogDiagnostics(void) {
+    static int tick;
+    static uint64_t lastBlocks;
+    tick++;
+    if (tick % 10 != 0) {
+        return;
+    }
+    SFDTelemetry t;
+    if (!SFDReadTelemetry(&t)) {
+        return;
+    }
+    if (t.totalBlocks == lastBlocks) {
+        return;
+    }
+    lastBlocks = t.totalBlocks;
+    SFLog(@"dsp diag path=%d on=%d perm=%d reason=%d fmtBad=%d blocks=%llu processed=%llu pathSkips=%d ownerSkips=%d skipAud=%d ownerChanges=%d resets=%d",
+          t.pathId, t.realtimeOn, t.permanent, t.reason, t.formatBad,
+          (unsigned long long)t.totalBlocks, (unsigned long long)t.processedBlocks,
+          t.pathSkips, t.ownerSkips, t.skippedAudible, t.ownerChanges, t.stateResets);
+}
+
+// Publishes the saved settings at mount time and keeps serving late requests
+// from the audio paths (first callback, owner change) without requiring the
+// Tesla panel to be opened first.
+static void SFStartSettingsPump(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [SFEffectChain applyAllSettings];
+            gSFSettingsPump = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                              repeats:YES
+                                                                block:^(__unused NSTimer *timer) {
+                if (SFDConsumeSettingsApplyRequest()) {
+                    [SFEffectChain applyAllSettings];
+                }
+                SFSelfCheckTick();
+                SFDLogDiagnostics();
+                SFLicenseRefresh();
+            }];
+            [[NSNotificationCenter defaultCenter]
+                addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(__unused NSNotification *note) {
+                [SFEffectChain applyAllSettings];
+            }];
+            // Second pass after the host has finished its own launch work.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.8 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [SFEffectChain applyAllSettings];
+            });
+        });
+    });
+}
+
+// Each subsystem starts in isolation: a failure inside one of them must never
+// take the whole tweak (menu + HUD) down with it.
+static void SFStartSafely(NSString *name, void (^block)(void)) {
+    @try {
+        block();
+    } @catch (NSException *exception) {
+        SFLog(@"start %@ failed: %@ %@", name, exception.name, exception.reason);
+    }
+}
+
 __attribute__((constructor))
 static void SFInjectInitialize(void) {
-    SFLog(@"inject ctor build v4.28-1130 pid=%d", getpid());
-    SFAwemePlusLoadPlugin();
-    [SFDownloadHostTracker start];
-    [SFAudioUnitProcessor start];
-    [SFDouyinProcessor start];
-    [SFGlobalGesture start];
+    SFLog(@"inject ctor build v5.68-1295 mixfade pid=%d", getpid());
+    SFStartSafely(@"license", ^{ SFLicenseRefresh(); });
+    SFStartSafely(@"awemeplus", ^{ SFAwemePlusLoadPlugin(); });
+    SFStartSafely(@"audiounit", ^{ [SFAudioUnitProcessor start]; });
+    SFStartSafely(@"douyin", ^{ [SFDouyinProcessor start]; });
+    SFStartSafely(@"gesture", ^{ [SFGlobalGesture start]; });
+    SFStartSafely(@"settings", ^{ SFStartSettingsPump(); });
+    SFStartSafely(@"hud", ^{ [SFMeterHUD start]; });
 }

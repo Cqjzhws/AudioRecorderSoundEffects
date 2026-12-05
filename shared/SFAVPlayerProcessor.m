@@ -13,10 +13,9 @@
 #import <mach/mach_time.h>
 #import "SFEffectSettings.h"
 #import "SFDouyinProcessor.h"
-#import "SFMaxDSP.h"
 #import "SFLog.h"
 
-#define SF_AV_MAX_STATES 4
+#define SF_AV_MAX_STATES 8
 #define SF_AV_MAX_CHANNELS 8
 #define SF_AV_MAX_FRAMES 32768
 #define SF_AV_MAX_SR 96000.0f
@@ -37,15 +36,10 @@ typedef struct {
     int eqEnabled;
     SF_AVBiquad eq[SF_AV_EQ_BANDS];
     float eqGain;
-    int delayEnabled;
-    float delayTime, delayWet, delayFeedback, delayLPAlpha;
     int reverbEnabled;
     float reverbWet, reverbGain;
     float combFeedback[SF_AV_MAX_CHANNELS][SF_AV_COMB];
     float balanceL, balanceR;
-    int maxEnabled;
-    SFMaxDSPParams maxParams;
-    int maxLimiter;
     int anyEffect;
 } SF_AVParams;
 
@@ -56,14 +50,7 @@ typedef struct {
     float eqGlobal;
     int reverbEnabled;
     float reverb[6];
-    int delayEnabled;
-    float delay[4];
     float balance;
-    int maxEnabled;
-    float maxSub, maxBass, maxPresence, maxAir, maxExciter, maxWidth;
-    float maxThreshold, maxRatio, maxAttack, maxRelease, maxOutput;
-    int maxCompressor;
-    int maxLimiter;
 } SF_AVConfig;
 
 typedef struct {
@@ -79,12 +66,7 @@ typedef struct {
     SF_AVParams params[2];
     volatile int paramBank;
 
-    float *delayBuffer[SF_AV_MAX_CHANNELS];
-    UInt32 delayCapacity;
-    UInt32 delayWrite;
-    float delayLP[SF_AV_MAX_CHANNELS];
-    float exciterLP[SF_AV_MAX_CHANNELS];
-    SFMaxDSPState maxState;
+    float limiterGain;
 
     float *combBuffer[SF_AV_MAX_CHANNELS][SF_AV_COMB];
     UInt32 combLength[SF_AV_MAX_CHANNELS][SF_AV_COMB];
@@ -116,6 +98,7 @@ static IMP gOriginalInitWithAsset;
 static IMP gOriginalInitWithURL;
 static IMP gOriginalInitWithAssetKeys;
 static IMP gOriginalSetAsset;
+static IMP gOriginalCopyWithZone;
 static IMP gOriginalPlay;
 static IMP gOriginalPlayImmediately;
 static IMP gOriginalSetRate;
@@ -156,28 +139,7 @@ static void SF_AVLoadConfig(void) {
     for (int i = 0; i < 6; i++) {
         gAVConfig.reverb[i] = reverbValues[i];
     }
-    float delayValues[4] = {0};
-    BOOL delayEnabled = NO;
-    [settings getEffectiveDelayValues:delayValues enabled:&delayEnabled];
-    gAVConfig.delayEnabled = delayEnabled ? 1 : 0;
-    for (int i = 0; i < 4; i++) {
-        gAVConfig.delay[i] = delayValues[i];
-    }
     gAVConfig.balance = [settings effectiveBalance];
-    gAVConfig.maxEnabled = settings.maxEnabled ? 1 : 0;
-    gAVConfig.maxSub = settings.maxSub;
-    gAVConfig.maxBass = settings.maxBass;
-    gAVConfig.maxPresence = settings.maxPresence;
-    gAVConfig.maxAir = settings.maxAir;
-    gAVConfig.maxExciter = settings.maxExciter;
-    gAVConfig.maxWidth = settings.maxWidth;
-    gAVConfig.maxThreshold = settings.maxThreshold;
-    gAVConfig.maxRatio = settings.maxRatio;
-    gAVConfig.maxAttack = settings.maxAttack;
-    gAVConfig.maxRelease = settings.maxRelease;
-    gAVConfig.maxOutput = settings.maxOutput;
-    gAVConfig.maxCompressor = settings.maxCompressor ? 1 : 0;
-    gAVConfig.maxLimiter = (gAVConfig.maxEnabled && settings.maxLimiter) ? 1 : 0;
 }
 
 static float SF_AVClamp(float value, float low, float high) {
@@ -225,13 +187,6 @@ static void SF_AVComputeParams(SF_AVState *state, int bank) {
                      gAVConfig.eqEnabled ? gAVConfig.eqGains[i] : 0.0f,
                      0.667f, &p->eq[i]);
     }
-    p->delayEnabled = gAVConfig.delayEnabled;
-    p->delayWet = gAVConfig.delayEnabled ? SF_AVClamp(gAVConfig.delay[0] / 100.0f, 0, 1) : 0;
-    p->delayTime = SF_AVClamp(gAVConfig.delay[1], 0, 2);
-    p->delayFeedback = SF_AVClamp(gAVConfig.delay[2] / 100.0f, -0.95f, 0.95f);
-    float cutoff = SF_AVClamp(gAVConfig.delay[3], 10.0f, (float)state->sampleRate * 0.49f);
-    p->delayLPAlpha = SF_AVClamp(expf(-2.0f * (float)M_PI * cutoff / (float)state->sampleRate),
-                                 0, 0.9999f);
     p->reverbEnabled = gAVConfig.reverbEnabled;
     p->reverbWet = gAVConfig.reverbEnabled ? SF_AVClamp(gAVConfig.reverb[0] / 100.0f, 0, 1) : 0;
     p->reverbGain = powf(10.0f, gAVConfig.reverb[1] / 20.0f);
@@ -243,32 +198,17 @@ static void SF_AVComputeParams(SF_AVState *state, int bank) {
             p->combFeedback[c][k] = SF_AVClamp(feedback, 0, 0.95f);
         }
     }
-    p->anyEffect = (gAVConfig.eqEnabled || gAVConfig.reverbEnabled || gAVConfig.delayEnabled ||
-                    fabsf(gAVConfig.balance) > 0.001f ||
-                    gAVConfig.maxEnabled) && gAVConfig.apply;
+    p->anyEffect = (gAVConfig.eqEnabled || gAVConfig.reverbEnabled ||
+                    fabsf(gAVConfig.balance) > 0.001f) && gAVConfig.apply;
     float balance = SF_AVClamp(gAVConfig.balance, -1.0f, 1.0f);
     p->balanceL = balance > 0.0f ? 1.0f - balance : 1.0f;
     p->balanceR = balance < 0.0f ? 1.0f + balance : 1.0f;
-    p->maxEnabled = gAVConfig.maxEnabled;
-    if (p->maxEnabled) {
-        SFMaxDSPBuild(&p->maxParams, (float)state->sampleRate,
-                      gAVConfig.maxSub, gAVConfig.maxBass, gAVConfig.maxPresence,
-                      gAVConfig.maxAir, gAVConfig.maxExciter, gAVConfig.maxWidth,
-                      gAVConfig.maxThreshold, gAVConfig.maxRatio, gAVConfig.maxAttack,
-                      gAVConfig.maxRelease, gAVConfig.maxOutput,
-                      gAVConfig.maxCompressor);
-    } else {
-        memset(&p->maxParams, 0, sizeof(p->maxParams));
-    }
-    p->maxLimiter = gAVConfig.maxLimiter;
     __atomic_store_n(&state->paramBank, bank, __ATOMIC_RELEASE);
 }
 
 static void SF_AVResetRuntime(SF_AVState *state) {
     memset(state->eqState, 0, sizeof(state->eqState));
-    memset(state->delayLP, 0, sizeof(state->delayLP));
-    memset(state->exciterLP, 0, sizeof(state->exciterLP));
-    state->delayWrite = 0;
+    state->limiterGain = 1.0f;
     for (UInt32 c = 0; c < SF_AV_MAX_CHANNELS; c++) {
         for (int k = 0; k < SF_AV_COMB; k++) {
             state->combIndex[c][k] = 0;
@@ -280,59 +220,96 @@ static void SF_AVResetRuntime(SF_AVState *state) {
     }
 }
 
-static SF_AVState *SF_AVCreateState(void) {
-    SF_AVState *state = calloc(1, sizeof(SF_AVState));
-    if (!state) return NULL;
-    state->sampleRate = SF_AV_MAX_SR;
-    state->channels = SF_AV_MAX_CHANNELS;
-    state->maxFrames = SF_AV_MAX_FRAMES;
-    state->delayCapacity = (UInt32)(SF_AV_MAX_SR * 2.05f) + 4;
+static void SF_AVFreeBuffers(SF_AVState *state) {
+    if (!state) return;
+    free(state->scratch);
+    state->scratch = NULL;
+    free(state->planes);
+    state->planes = NULL;
+    for (UInt32 c = 0; c < SF_AV_MAX_CHANNELS; c++) {
+        for (int k = 0; k < SF_AV_COMB; k++) {
+            free(state->combBuffer[c][k]);
+            state->combBuffer[c][k] = NULL;
+        }
+        for (int a = 0; a < SF_AV_ALLPASS; a++) {
+            free(state->apBuffer[c][a]);
+            state->apBuffer[c][a] = NULL;
+        }
+    }
+}
+
+static void SF_AVUnregisterState(SF_AVState *state) {
+    for (int i = 0; i < SF_AV_MAX_STATES; i++) {
+        SF_AVState *expected = state;
+        __atomic_compare_exchange_n(&gAVStates[i], &expected, NULL, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+    }
+}
+
+// Heavy DSP buffers are allocated only when a tap is actually prepared for
+// playback.  A feed app preloads many AVPlayerItems; allocating a full state
+// for every item exhausted the small pool and left later videos with no
+// effect, which looked like "some videos have no sound processing".
+static BOOL SF_AVAllocateDSP(SF_AVState *state) {
+    if (!state) return NO;
+    if (state->scratch) return YES;
     size_t scratchCount = (size_t)state->maxFrames * SF_AV_MAX_CHANNELS;
     state->scratch = calloc(scratchCount, sizeof(float));
     state->planes = calloc(SF_AV_MAX_CHANNELS, sizeof(float *));
     if (!state->scratch || !state->planes) {
-        free(state->scratch); free(state->planes); free(state);
-        return NULL;
+        SF_AVFreeBuffers(state);
+        return NO;
     }
     for (UInt32 c = 0; c < SF_AV_MAX_CHANNELS; c++) {
         state->planes[c] = state->scratch + (size_t)c * state->maxFrames;
-        state->delayBuffer[c] = calloc(state->delayCapacity, sizeof(float));
         for (int k = 0; k < SF_AV_COMB; k++) {
             UInt32 len = (UInt32)(SF_AVCombMs[c][k] * SF_AV_MAX_SR / 1000.0f);
             state->combLength[c][k] = len < 1 ? 1 : len;
             state->combBuffer[c][k] = calloc(state->combLength[c][k], sizeof(float));
+            if (!state->combBuffer[c][k]) {
+                SF_AVFreeBuffers(state);
+                return NO;
+            }
         }
         for (int a = 0; a < SF_AV_ALLPASS; a++) {
             UInt32 len = (UInt32)(SF_AVAllpassMs[c][a] * SF_AV_MAX_SR / 1000.0f);
             state->apLength[c][a] = len < 1 ? 1 : len;
             state->apBuffer[c][a] = calloc(state->apLength[c][a], sizeof(float));
+            if (!state->apBuffer[c][a]) {
+                SF_AVFreeBuffers(state);
+                return NO;
+            }
         }
     }
     for (int i = 0; i < SF_AV_MAX_STATES; i++) {
         SF_AVState *expected = NULL;
         if (__atomic_compare_exchange_n(&gAVStates[i], &expected, state, false,
                                         __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-            return state;
+            return YES;
         }
     }
-    free(state);
-    return NULL;
+    SF_AVFreeBuffers(state);
+    return NO;
+}
+
+static void SF_AVReleaseDSP(SF_AVState *state) {
+    if (!state) return;
+    SF_AVUnregisterState(state);
+    SF_AVFreeBuffers(state);
+}
+
+static SF_AVState *SF_AVCreateState(void) {
+    SF_AVState *state = calloc(1, sizeof(SF_AVState));
+    if (!state) return NULL;
+    state->sampleRate = SF_AV_MAX_SR;
+    state->channels = SF_AV_MAX_CHANNELS;
+    state->maxFrames = SF_AV_MAX_FRAMES;
+    return state;
 }
 
 static void SF_AVDestroyState(SF_AVState *state) {
     if (!state) return;
-    for (int i = 0; i < SF_AV_MAX_STATES; i++) {
-        SF_AVState *expected = state;
-        __atomic_compare_exchange_n(&gAVStates[i], &expected, NULL, false,
-                                    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
-    }
-    free(state->scratch);
-    free(state->planes);
-    for (UInt32 c = 0; c < SF_AV_MAX_CHANNELS; c++) {
-        free(state->delayBuffer[c]);
-        for (int k = 0; k < SF_AV_COMB; k++) free(state->combBuffer[c][k]);
-        for (int a = 0; a < SF_AV_ALLPASS; a++) free(state->apBuffer[c][a]);
-    }
+    SF_AVReleaseDSP(state);
     free(state);
 }
 
@@ -400,31 +377,6 @@ static BOOL SF_AVProcessPlanar(SF_AVState *state, float **planes, UInt32 frames)
             }
         }
     }
-    if (p->delayEnabled && p->delayWet > 0) {
-        for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < state->channels; c++) {
-                UInt32 delaySamples = (UInt32)(p->delayTime * state->sampleRate);
-                if (delaySamples < 1) delaySamples = 1;
-                if (delaySamples >= state->delayCapacity) delaySamples = state->delayCapacity - 1;
-                UInt32 read = (state->delayWrite + state->delayCapacity - delaySamples) %
-                              state->delayCapacity;
-                float delayed = state->delayBuffer[c][read];
-                state->delayLP[c] = delayed * (1.0f - p->delayLPAlpha) +
-                                    state->delayLP[c] * p->delayLPAlpha;
-                state->delayBuffer[c][state->delayWrite] =
-                    planes[c][i] + state->delayLP[c] * p->delayFeedback;
-                planes[c][i] = planes[c][i] * (1.0f - p->delayWet) + delayed * p->delayWet;
-            }
-            state->delayWrite++;
-            if (state->delayWrite >= state->delayCapacity) state->delayWrite = 0;
-        }
-    }
-
-    if (p->maxEnabled) {
-        SFMaxDSPProcess(&state->maxState, &p->maxParams, planes, frames,
-                        state->channels, 1);
-    }
-
     if (p->balanceL != 1.0f || p->balanceR != 1.0f) {
         UInt32 stereo = MIN(state->channels, (UInt32)2);
         for (UInt32 c = 0; c < stereo; c++) {
@@ -435,11 +387,9 @@ static BOOL SF_AVProcessPlanar(SF_AVState *state, float **planes, UInt32 frames)
         }
     }
 
-    if (p->maxEnabled && p->maxLimiter) {
-        for (UInt32 c = 0; c < state->channels; c++) {
-            for (UInt32 i = 0; i < frames; i++) {
-                planes[c][i] = SF_AVSoftLimit(planes[c][i]);
-            }
+    for (UInt32 c = 0; c < state->channels; c++) {
+        for (UInt32 i = 0; i < frames; i++) {
+            planes[c][i] = SF_AVSoftLimit(planes[c][i]);
         }
     }
 
@@ -456,7 +406,6 @@ static BOOL SF_AVProcessPlanar(SF_AVState *state, float **planes, UInt32 frames)
         int remaining = gray - (int)frames;
         __atomic_store_n(&state->grayFrames, remaining > 0 ? remaining : 0, __ATOMIC_RELEASE);
     }
-    __atomic_add_fetch(&gSFAppliedFrames, frames, __ATOMIC_RELAXED);
     return YES;
 }
 
@@ -486,6 +435,14 @@ static void SF_AVTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
     __atomic_store_n(&state->formatOK, planarFloat ? 1 : 0, __ATOMIC_RELEASE);
     if (!planarFloat) {
         __atomic_store_n(&state->reason, 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&state->prepared, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!SF_AVAllocateDSP(state)) {
+        // Pool full: leave this tap as a pure passthrough instead of failing
+        // the whole item.
+        __atomic_store_n(&state->formatOK, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&state->reason, 3, __ATOMIC_RELEASE);
         __atomic_store_n(&state->prepared, 1, __ATOMIC_RELEASE);
         return;
     }
@@ -519,7 +476,41 @@ static void SF_AVTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
 
 static void SF_AVTapUnprepare(MTAudioProcessingTapRef tap) {
     SF_AVState *state = (SF_AVState *)MTAudioProcessingTapGetStorage(tap);
-    if (state) __atomic_store_n(&state->prepared, 0, __ATOMIC_RELEASE);
+    if (state) {
+        __atomic_store_n(&state->prepared, 0, __ATOMIC_RELEASE);
+        SF_AVReleaseDSP(state); // free buffers + pool slot while not playing
+    }
+}
+
+static float SF_AVRmsBufferList(AudioBufferList *abl, UInt32 frames, UInt32 channels) {
+    if (!abl || frames == 0) return 0.0f;
+    double sum = 0.0;
+    UInt32 count = MIN(channels, abl->mNumberBuffers);
+    UInt32 samples = 0;
+    for (UInt32 c = 0; c < count; c++) {
+        const float *p = abl->mBuffers[c].mData;
+        if (!p) continue;
+        for (UInt32 i = 0; i < frames; i++) {
+            float v = p[i];
+            sum += (double)v * v;
+        }
+        samples += frames;
+    }
+    return samples ? (float)sqrt(sum / (double)samples) : 0.0f;
+}
+
+static float SF_AVRmsPlanes(float **planes, UInt32 frames, UInt32 channels) {
+    if (!planes || frames == 0 || channels == 0) return 0.0f;
+    double sum = 0.0;
+    for (UInt32 c = 0; c < channels; c++) {
+        float *p = planes[c];
+        if (!p) continue;
+        for (UInt32 i = 0; i < frames; i++) {
+            float v = p[i];
+            sum += (double)v * v;
+        }
+    }
+    return (float)sqrt(sum / ((double)frames * (double)channels));
 }
 
 static void SF_AVTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames,
@@ -530,33 +521,64 @@ static void SF_AVTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrame
     if (status != noErr) return;
     if (SFDouyinIsActive()) return;
     SF_AVState *state = (SF_AVState *)MTAudioProcessingTapGetStorage(tap);
-    if (!state || !__atomic_load_n(&state->prepared, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&state->formatOK, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&state->permanent, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE)) {
-        return;
-    }
+    if (!state) return;
+
     UInt32 frames = (UInt32)(numberFramesOut ? *numberFramesOut : numberFrames);
-    if (frames == 0 || frames > state->maxFrames) {
-        __atomic_add_fetch(&state->bypassed, 1, __ATOMIC_RELAXED);
+    BOOL prepared = __atomic_load_n(&state->prepared, __ATOMIC_ACQUIRE) != 0;
+    BOOL formatOK = __atomic_load_n(&state->formatOK, __ATOMIC_ACQUIRE) != 0;
+    BOOL on = prepared && formatOK &&
+              !__atomic_load_n(&state->permanent, __ATOMIC_ACQUIRE) &&
+              __atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE) != 0;
+    BOOL canRead = formatOK && state->channels > 0 && frames > 0 &&
+                   frames <= state->maxFrames &&
+                   bufferListInOut->mNumberBuffers >= state->channels;
+    float inRms = 0.0f;
+    if (canRead) {
+        for (UInt32 c = 0; c < state->channels; c++) {
+            if (!bufferListInOut->mBuffers[c].mData) {
+                canRead = NO;
+                break;
+            }
+        }
+    }
+    if (canRead) {
+        inRms = SF_AVRmsBufferList(bufferListInOut, frames, state->channels);
+    }
+
+    if (!on || !canRead) {
+        // Still drive the level meter with the source signal, so hosts such as
+        // jetAudio show a moving bar even when the effect is off/bypassed.
+        if (formatOK && frames > 0) {
+            SFMeterPublish(inRms, inRms);
+        }
+        if (frames == 0 || frames > state->maxFrames) {
+            __atomic_add_fetch(&state->bypassed, 1, __ATOMIC_RELAXED);
+        }
         return;
     }
-    if (bufferListInOut->mNumberBuffers < state->channels) return;
+
     for (UInt32 c = 0; c < state->channels; c++) {
-        if (!bufferListInOut->mBuffers[c].mData) return;
         memcpy(state->planes[c], bufferListInOut->mBuffers[c].mData, frames * sizeof(float));
     }
     uint64_t started = SF_AVNowMicros();
-    if (!SF_AVProcessPlanar(state, state->planes, frames)) return;
-    uint64_t elapsed = SF_AVNowMicros() - started;
-    if (elapsed > SF_AV_TIMEOUT_US) {
-        SF_AVFail(state, 9);
+    if (!SF_AVProcessPlanar(state, state->planes, frames)) {
+        SFMeterPublish(inRms, inRms);
         return;
     }
+    uint64_t elapsed = SF_AVNowMicros() - started;
+    if (elapsed > SF_AV_TIMEOUT_US) {
+        // Transient stall (e.g. a CPU spike while scrolling): skip this block
+        // but keep the tap alive for the next one instead of latching off.
+        __atomic_add_fetch(&state->bypassed, 1, __ATOMIC_RELAXED);
+        SFMeterPublish(inRms, inRms);
+        return;
+    }
+    float outRms = SF_AVRmsPlanes(state->planes, frames, state->channels);
     for (UInt32 c = 0; c < state->channels; c++) {
         memcpy(bufferListInOut->mBuffers[c].mData, state->planes[c], frames * sizeof(float));
     }
     __atomic_add_fetch(&state->processed, 1, __ATOMIC_RELAXED);
+    SFMeterPublish(inRms, outRms);
 }
 
 // MARK: - AVPlayerItem / AVPlayer hooks
@@ -567,6 +589,7 @@ static void SF_AVTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrame
 - (instancetype)sf_initWithAsset:(AVAsset *)asset
        automaticallyLoadedAssetKeys:(NSArray<NSString *> *)keys;
 - (void)sf_setAsset:(AVAsset *)asset;
+- (id)sf_copyWithZone:(NSZone *)zone;
 - (void)sf_setAudioMix:(AVAudioMix *)mix;
 - (AVAudioMix *)sf_mixByMergingTap:(MTAudioProcessingTapRef)tap existing:(AVAudioMix *)existing;
 @end
@@ -579,6 +602,7 @@ static void SF_AVTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrame
 @end
 
 static const void *SFAVTapKey = &SFAVTapKey;
+static const void *SFAVAssetKey = &SFAVAssetKey;
 
 @implementation AVPlayerItem (SFHooks)
 - (instancetype)sf_initWithAsset:(AVAsset *)asset {
@@ -613,6 +637,15 @@ static const void *SFAVTapKey = &SFAVTapKey;
     __atomic_add_fetch(&gAVPlayerHookHits, 1, __ATOMIC_RELAXED);
     ((void (*)(id, SEL, AVAsset *))gOriginalSetAsset)(self, @selector(setAsset:), asset);
     [SFAVPlayerProcessor ensureTapForItem:self attempts:50];
+}
+
+- (id)sf_copyWithZone:(NSZone *)zone {
+    id item = ((id (*)(id, SEL, NSZone *))gOriginalCopyWithZone)(
+        self, @selector(copyWithZone:), zone);
+    if (item) {
+        [SFAVPlayerProcessor ensureTapForItem:item attempts:50];
+    }
+    return item;
 }
 
 - (void)sf_setAudioMix:(AVAudioMix *)mix {
@@ -714,6 +747,15 @@ static const void *SFAVTapKey = &SFAVTapKey;
             gOriginalInitWithAsset = method_getImplementation(initAsset);
             method_exchangeImplementations(initAsset, sfInitAsset);
         }
+        // AVPlayerLooper duplicates its template item; copies must get a tap.
+        Method copy = class_getInstanceMethod([AVPlayerItem class],
+                                              @selector(copyWithZone:));
+        Method sfCopy = class_getInstanceMethod([AVPlayerItem class],
+                                                @selector(sf_copyWithZone:));
+        if (copy && sfCopy) {
+            gOriginalCopyWithZone = method_getImplementation(copy);
+            method_exchangeImplementations(copy, sfCopy);
+        }
         Method setMix = class_getInstanceMethod([AVPlayerItem class], @selector(setAudioMix:));
         Method sfSetMix = class_getInstanceMethod([AVPlayerItem class], @selector(sf_setAudioMix:));
         if (setMix && sfSetMix) {
@@ -811,7 +853,23 @@ static const void *SFAVTapKey = &SFAVTapKey;
 + (void)ensureTapForItem:(AVPlayerItem *)item attempts:(NSInteger)attempts {
     __atomic_add_fetch(&gAVInstallAttempts, 1, __ATOMIC_RELAXED);
     if (!item) return;
-    if (objc_getAssociatedObject(item, SFAVTapKey)) {
+    MTAudioProcessingTapRef existingTap =
+        (__bridge MTAudioProcessingTapRef)objc_getAssociatedObject(item, SFAVTapKey);
+    if (existingTap) {
+        // Reused item got a new asset (common when the feed swaps videos):
+        // merge the existing tap into the new asset's tracks again, otherwise
+        // that video plays with no effect.
+        id lastAsset = objc_getAssociatedObject(item, SFAVAssetKey);
+        if (lastAsset != (id)item.asset) {
+            objc_setAssociatedObject(item, SFAVAssetKey, item.asset,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            AVAudioMix *mix = [item sf_mixByMergingTap:existingTap
+                                             existing:item.audioMix];
+            if (gOriginalSetAudioMix) {
+                ((void (*)(id, SEL, AVAudioMix *))gOriginalSetAudioMix)(
+                    item, @selector(setAudioMix:), mix);
+            }
+        }
         __atomic_store_n(&gAVLastInstallStatus, 1, __ATOMIC_RELEASE);
         return;
     }
@@ -868,6 +926,8 @@ static const void *SFAVTapKey = &SFAVTapKey;
     state->tap = tap;
     objc_setAssociatedObject(item, SFAVTapKey, (__bridge id)tap,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(item, SFAVAssetKey, item.asset,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     AVAudioMix *mix = [item sf_mixByMergingTap:tap existing:item.audioMix];
     if (gOriginalSetAudioMix) {
         ((void (*)(id, SEL, AVAudioMix *))gOriginalSetAudioMix)(item,
@@ -896,66 +956,8 @@ static const void *SFAVTapKey = &SFAVTapKey;
     }
 }
 
-+ (NSString *)statusText {
-    if (![SFEffectSettings sharedSettings].applyToPlayback) return @"已关闭";
-    BOOL any = NO;
-    BOOL anyOn = NO;
-    BOOL anyPrepared = NO;
-    BOOL anyPermanent = NO;
-    BOOL anyProcessed = NO;
-    BOOL anyBypassed = NO;
-    BOOL anyBadFormat = NO;
-    int reason = 0;
-    for (int i = 0; i < SF_AV_MAX_STATES; i++) {
-        SF_AVState *state = __atomic_load_n(&gAVStates[i], __ATOMIC_ACQUIRE);
-        if (!state) continue;
-        any = YES;
-        if (state->prepared) anyPrepared = YES;
-        if (state->realtimeOn) anyOn = YES;
-        if (state->permanent) { anyPermanent = YES; reason = state->reason; }
-        if (__atomic_load_n(&state->processed, __ATOMIC_RELAXED) > 0) anyProcessed = YES;
-        if (__atomic_load_n(&state->bypassed, __ATOMIC_RELAXED) > 0) anyBypassed = YES;
-        if (state->prepared && !state->formatOK) anyBadFormat = YES;
-    }
-    if (!any) return nil;
-    if (anyPermanent) {
-        if (reason == 9) return @"已停用：AVPlayer 回调超时";
-        if (reason == 7) return @"已停用：AVPlayer 自检失败";
-        return @"已停用：AVPlayer 处理失败";
-    }
-    for (int i = 0; i < SF_AV_MAX_STATES; i++) {
-        SF_AVState *state = __atomic_load_n(&gAVStates[i], __ATOMIC_ACQUIRE);
-        if (state && __atomic_load_n(&state->grayFrames, __ATOMIC_ACQUIRE) > 0) {
-            return @"直通：AVPlayer 灰度自检中";
-        }
-    }
-    if (anyOn) return @"打开：AVPlayer tap 已装";
-    if (anyBadFormat) return @"直通：AVPlayer 格式不支持";
-    BOOL configAny = gAVConfig.eqEnabled || gAVConfig.reverbEnabled ||
-                     gAVConfig.delayEnabled || gAVConfig.maxEnabled ||
-                     fabsf(gAVConfig.balance) > 0.001f;
-    if (anyPrepared && !anyProcessed && !anyBypassed) {
-        return configAny ? @"直通：AVPlayer tap 无回调"
-                         : @"直通：AVPlayer 无已启用效果";
-    }
-    if (!anyPrepared) return @"直通：AVPlayer 等待音频";
-    return @"直通：AVPlayer 无已启用效果";
-}
-
 + (BOOL)isAVPlayerInvolved {
     return __atomic_load_n(&gAVPlayerHookHits, __ATOMIC_ACQUIRE) > 0;
-}
-
-+ (nullable NSString *)noStateDiagnostic {
-    int attempts = __atomic_load_n(&gAVInstallAttempts, __ATOMIC_ACQUIRE);
-    if (attempts == 0) {
-        return [self isAVPlayerInvolved] ? @"直通：AVPlayer 未捕获条目" : nil;
-    }
-    int status = __atomic_load_n(&gAVLastInstallStatus, __ATOMIC_ACQUIRE);
-    if (status == 2) return @"直通：AVPlayer 无音频轨";
-    if (status == 3) return @"直通：AVPlayer tap 安装失败";
-    if (status == 1) return @"直通：AVPlayer 等待音频";
-    return @"直通：AVPlayer 未捕获条目";
 }
 
 @end

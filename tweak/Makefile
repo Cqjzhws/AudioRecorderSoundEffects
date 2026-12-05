@@ -9,17 +9,20 @@ TWEAK_NAME = SoundEffects
 SoundEffects_FILES = ../shared/SFAvailabilityShim.m \
     Tweak.xm \
     ../shared/SFEffectSettings.m \
-    ../shared/SFEffectPresets.m \
     ../shared/SFEffectChain.m \
     ../shared/SFTheme.m \
     ../shared/SFVerticalSlider.m \
     ../shared/SFEffectPanel.m \
-    ../shared/SFEQPanel.m \
-    ../shared/SFPitchPanel.m \
-    ../shared/SFReverbPanel.m \
-    ../shared/SFDelayPanel.m \
+    ../shared/SFTeslaPanel.m \
     ../shared/SFEffectPresenter.m \
     ../shared/SFEffectsMenu.m \
+    ../shared/SFMeterView.m \
+    ../shared/SFMeterHUD.m \
+    ../shared/SFColorSlider.m \
+    ../shared/SFEQCurveView.m \
+    ../shared/SFContactCard.m \
+    ../shared/SFLicense.m \
+    ../shared/SFHelp.m \
     ../shared/SFOverlayManager.m \
     ../shared/SFLog.m \
     ../shared/SFEngineInjector.m \

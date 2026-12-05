@@ -23,7 +23,6 @@
 #import "SFAVPlayerProcessor.h"
 #import "SFDouyinProcessor.h"
 #import "SFAudioUnitProcessor.h"
-#import "SFMaxDSP.h"
 #include "fishhook/fishhook.h"
 
 #define SF_AQ_MAX_STATES 2
@@ -70,20 +69,12 @@ typedef struct {
     int eqEnabled;
     SFBiquadCoeff eq[SF_EQ_BANDS];
     float eqGain;
-    int delayEnabled;
-    float delayTime;
-    float delayWet;
-    float delayFeedback;
-    float delayLPAlpha;
     int reverbEnabled;
     float reverbWet;
     float reverbGain;
     float combFeedback[SF_AQ_MAX_CHANNELS][SF_COMB_COUNT];
     float balanceL;
     float balanceR;
-    int maxEnabled;
-    SFMaxDSPParams maxParams;
-    int maxLimiter;
     int anyEffect;
 } SFParams;
 
@@ -100,12 +91,7 @@ typedef struct SF_AQState {
     SFParams params[2];
     volatile int paramBank;
 
-    float *delayBuffer[SF_AQ_MAX_CHANNELS];
-    UInt32 delayCapacity;
-    UInt32 delayWrite;
-    float delayLP[SF_AQ_MAX_CHANNELS];
-    float exciterLP[SF_AQ_MAX_CHANNELS];
-    SFMaxDSPState maxState;
+    float limiterGain;
 
     float *combBuffer[SF_AQ_MAX_CHANNELS][SF_COMB_COUNT];
     UInt32 combLength[SF_AQ_MAX_CHANNELS][SF_COMB_COUNT];
@@ -151,21 +137,6 @@ static OSStatus (*gOriginalEnqueue)(AudioQueueRef, AudioQueueBufferRef, UInt32, 
 static OSStatus (*gOriginalStart)(AudioQueueRef, AudioQueueTimelineRef);
 static OSStatus (*gOriginalDispose)(AudioQueueRef, Boolean);
 static OSStatus (*gOriginalSetProperty)(AudioQueueRef, AudioQueuePropertyID, const void *, UInt32);
-
-static const char *SFReasonName(int reason) {
-    switch (reason) {
-        case SF_AQ_REASON_UNSUPPORTED_FORMAT: return "unsupported-format";
-        case SF_AQ_REASON_FRAMES_TOO_LARGE: return "frames-too-large";
-        case SF_AQ_REASON_CONVERT_FAILED: return "convert-failed";
-        case SF_AQ_REASON_PROCESS_FAILED: return "audiounit-failed";
-        case SF_AQ_REASON_INACTIVE: return "inactive";
-        case SF_AQ_REASON_GRAY_FAILED: return "gray-validation-failed";
-        case SF_AQ_REASON_PERMANENT_BYPASS: return "permanent-bypass";
-        case SF_AQ_REASON_TIMEOUT: return "callback-timeout";
-        case SF_AQ_REASON_NO_STATE: return "no-state";
-        default: return "none";
-    }
-}
 
 static uint64_t SFNowMicros(void) {
     uint64_t ticks = mach_absolute_time();
@@ -253,17 +224,6 @@ static float SFClamp(float value, float low, float high) {
 
 // End-of-chain soft limiter: transparent below -0.45 dBFS, smooth knee above,
 // hard ceiling at 1.0. Only applied once, after every other stage.
-static inline float SFSoftLimit(float value) {
-    const float threshold = 0.95f;
-    float magnitude = fabsf(value);
-    if (magnitude <= threshold) {
-        return value;
-    }
-    float over = (magnitude - threshold) / (1.0f - threshold);
-    float limited = threshold + (1.0f - threshold) * tanhf(over);
-    return value < 0.0f ? -limited : limited;
-}
-
 static void SFComputePeaking(float sampleRate, float frequency, float gainDB,
                              float q, SFBiquadCoeff *coeff) {
     if (frequency <= 20.0f || frequency >= sampleRate * 0.49f ||
@@ -298,11 +258,8 @@ static void SFApplySettingsToState(SF_AQState *state) {
     BOOL requested = settings.applyToPlayback;
     BOOL eqEnabled = [settings effectiveEQEnabled];
     float reverbValues[6] = {0};
-    float delayValues[4] = {0};
     BOOL reverbEnabled = NO;
-    BOOL delayEnabled = NO;
     [settings getEffectiveReverbValues:reverbValues enabled:&reverbEnabled];
-    [settings getEffectiveDelayValues:delayValues enabled:&delayEnabled];
 
     int bank = 1 - __atomic_load_n(&state->paramBank, __ATOMIC_ACQUIRE);
     SFParams *p = &state->params[bank];
@@ -317,15 +274,6 @@ static void SFApplySettingsToState(SF_AQState *state) {
                          eqEnabled ? [settings effectiveEQGainAtIndex:i] : 0.0f,
                          0.667f, &p->eq[i]);
     }
-
-    p->delayEnabled = delayEnabled;
-    p->delayWet = delayEnabled ? SFClamp(delayValues[0] / 100.0f, 0.0f, 1.0f) : 0.0f;
-    p->delayTime = SFClamp(delayValues[1], 0.0f, 2.0f);
-    p->delayFeedback = SFClamp(delayValues[2] / 100.0f, -0.95f, 0.95f);
-    float cutoff = delayValues[3];
-    cutoff = SFClamp(cutoff, 10.0f, (float)state->asbd.mSampleRate * 0.49f);
-    p->delayLPAlpha = expf(-2.0f * (float)M_PI * cutoff / (float)state->asbd.mSampleRate);
-    p->delayLPAlpha = SFClamp(p->delayLPAlpha, 0.0f, 0.9999f);
 
     p->reverbEnabled = reverbEnabled;
     p->reverbWet = reverbEnabled ? SFClamp(reverbValues[0] / 100.0f, 0.0f, 1.0f) : 0.0f;
@@ -345,21 +293,8 @@ static void SFApplySettingsToState(SF_AQState *state) {
     p->balanceL = balance > 0.0f ? 1.0f - balance : 1.0f;
     p->balanceR = balance < 0.0f ? 1.0f + balance : 1.0f;
 
-    p->maxEnabled = settings.maxEnabled ? 1 : 0;
-    if (p->maxEnabled) {
-        SFMaxDSPBuild(&p->maxParams, (float)state->asbd.mSampleRate,
-                      settings.maxSub, settings.maxBass, settings.maxPresence,
-                      settings.maxAir, settings.maxExciter, settings.maxWidth,
-                      settings.maxThreshold, settings.maxRatio, settings.maxAttack,
-                      settings.maxRelease, settings.maxOutput,
-                      settings.maxCompressor ? 1 : 0);
-    } else {
-        memset(&p->maxParams, 0, sizeof(p->maxParams));
-    }
-    p->maxLimiter = (p->maxEnabled && settings.maxLimiter) ? 1 : 0;
-
-    p->anyEffect = (eqEnabled || reverbEnabled || delayEnabled ||
-                    fabsf(balance) > 0.001f || p->maxEnabled) && requested;
+    p->anyEffect = (eqEnabled || reverbEnabled ||
+                    fabsf(balance) > 0.001f) && requested;
 
     __atomic_store_n(&state->paramBank, bank, __ATOMIC_RELEASE);
 
@@ -371,9 +306,9 @@ static void SFApplySettingsToState(SF_AQState *state) {
     if (on && !previous) {
         __atomic_store_n(&state->grayFramesRemaining,
                          (int)(state->asbd.mSampleRate * 1.0), __ATOMIC_RELEASE);
-        SFLog(@"AQ realtime enabled: 1s gray phase (sr=%.0f ch=%u eq=%d rvb=%d dly=%d)",
+        SFLog(@"AQ realtime enabled: 1s gray phase (sr=%.0f ch=%u eq=%d rvb=%d)",
               state->asbd.mSampleRate, (unsigned)state->channels,
-              eqEnabled, reverbEnabled, delayEnabled);
+              eqEnabled, reverbEnabled);
     } else if (!on) {
         __atomic_store_n(&state->grayFramesRemaining, 0, __ATOMIC_RELEASE);
         if (previous) {
@@ -527,22 +462,34 @@ static inline float SFReverbProcess(SF_AQState *state, UInt32 channel, float inp
     return input * (1.0f - params->reverbWet) + value * params->reverbWet;
 }
 
-static inline float SFDelayProcess(SF_AQState *state, UInt32 channel, float input,
-                                   const SFParams *params) {
-    if (!params->delayEnabled || params->delayWet <= 0.0f || state->delayCapacity < 2) {
-        return input;
+// Simple end-of-chain peak limiter (same protection the main DSP applies).
+static void SFApplyAQLimiter(SF_AQState *state, UInt32 frames) {
+    float gain = state->limiterGain;
+    if (!isfinite(gain) || gain <= 0.0f || gain > 1.0f) gain = 1.0f;
+    float sr = state->asbd.mSampleRate;
+    float attack = expf(-1.0f / (0.0005f * sr));
+    float release = expf(-1.0f / (0.200f * sr));
+    if (!(attack > 0.0f && attack < 1.0f)) attack = 0.999f;
+    if (!(release > 0.0f && release < 1.0f)) release = 0.9999f;
+    const float threshold = 0.95f;
+    for (UInt32 i = 0; i < frames; i++) {
+        float peak = 0.0f;
+        for (UInt32 c = 0; c < state->channels; c++) {
+            float magnitude = fabsf(state->planes[c][i]);
+            if (magnitude > peak) peak = magnitude;
+        }
+        float target = peak > threshold ? threshold / peak : 1.0f;
+        float coeff = target < gain ? attack : release;
+        gain = coeff * gain + (1.0f - coeff) * target;
+        if (!isfinite(gain) || gain <= 0.0f || gain > 1.0f) gain = 1.0f;
+        for (UInt32 c = 0; c < state->channels; c++) {
+            float value = state->planes[c][i] * gain;
+            if (value > 1.0f) value = 1.0f;
+            if (value < -1.0f) value = -1.0f;
+            state->planes[c][i] = value;
+        }
     }
-    UInt32 delaySamples = (UInt32)(params->delayTime * state->asbd.mSampleRate);
-    if (delaySamples < 1) delaySamples = 1;
-    if (delaySamples >= state->delayCapacity) delaySamples = state->delayCapacity - 1;
-    UInt32 readIndex = (state->delayWrite + state->delayCapacity - delaySamples) %
-                       state->delayCapacity;
-    float delayed = state->delayBuffer[channel][readIndex];
-    state->delayLP[channel] = delayed * (1.0f - params->delayLPAlpha) +
-                              state->delayLP[channel] * params->delayLPAlpha;
-    state->delayBuffer[channel][state->delayWrite] =
-        input + state->delayLP[channel] * params->delayFeedback;
-    return input * (1.0f - params->delayWet) + delayed * params->delayWet;
+    state->limiterGain = gain;
 }
 
 static void SFCommitPermanentBypass(SF_AQState *state, int reason) {
@@ -550,6 +497,20 @@ static void SFCommitPermanentBypass(SF_AQState *state, int reason) {
     __atomic_store_n(&state->realtimeOn, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&state->grayFramesRemaining, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&state->bypassReason, reason, __ATOMIC_RELEASE);
+}
+
+static float SFAQRmsPlanes(float **planes, UInt32 frames, UInt32 channels) {
+    if (!planes || frames == 0 || channels == 0) return 0.0f;
+    double sum = 0.0;
+    for (UInt32 c = 0; c < channels; c++) {
+        float *p = planes[c];
+        if (!p) continue;
+        for (UInt32 i = 0; i < frames; i++) {
+            float v = p[i];
+            sum += (double)v * v;
+        }
+    }
+    return (float)sqrt(sum / ((double)frames * (double)channels));
 }
 
 static void SFProcessBuffer(SF_AQState *state, AudioQueueBufferRef buffer) {
@@ -585,6 +546,8 @@ static void SFProcessBuffer(SF_AQState *state, AudioQueueBufferRef buffer) {
         return;
     }
 
+    float inRms = SFAQRmsPlanes(state->planes, frames, state->channels);
+
     int bank = __atomic_load_n(&state->paramBank, __ATOMIC_ACQUIRE);
     const SFParams *params = &state->params[bank];
     int gray = __atomic_load_n(&state->grayFramesRemaining, __ATOMIC_ACQUIRE);
@@ -616,20 +579,7 @@ static void SFProcessBuffer(SF_AQState *state, AudioQueueBufferRef buffer) {
     }
 
     __atomic_store_n(&gLastStep, SF_STEP_DELAY, __ATOMIC_RELAXED);
-    if (params->delayEnabled && params->delayWet > 0.0f) {
-        for (UInt32 i = 0; i < frames; i++) {
-            for (UInt32 c = 0; c < state->channels; c++) {
-                state->planes[c][i] = SFDelayProcess(state, c, state->planes[c][i], params);
-            }
-            state->delayWrite++;
-            if (state->delayWrite >= state->delayCapacity) state->delayWrite = 0;
-        }
-    }
-
-    if (params->maxEnabled) {
-        SFMaxDSPProcess(&state->maxState, &params->maxParams, state->planes,
-                        frames, state->channels, 1);
-    }
+    SFApplyAQLimiter(state, frames);
 
     if (params->balanceL != 1.0f || params->balanceR != 1.0f) {
         UInt32 stereo = MIN(state->channels, (UInt32)2);
@@ -638,15 +588,6 @@ static void SFProcessBuffer(SF_AQState *state, AudioQueueBufferRef buffer) {
             float *samples = state->planes[c];
             for (UInt32 i = 0; i < frames; i++) {
                 samples[i] *= gain;
-            }
-        }
-    }
-
-    if (params->maxEnabled && params->maxLimiter) {
-        for (UInt32 c = 0; c < state->channels; c++) {
-            float *samples = state->planes[c];
-            for (UInt32 i = 0; i < frames; i++) {
-                samples[i] = SFSoftLimit(samples[i]);
             }
         }
     }
@@ -666,16 +607,15 @@ static void SFProcessBuffer(SF_AQState *state, AudioQueueBufferRef buffer) {
         __atomic_store_n(&state->grayFramesRemaining, remaining > 0 ? remaining : 0,
                          __ATOMIC_RELEASE);
     }
-    __atomic_add_fetch(&gSFAppliedFrames, frames, __ATOMIC_RELAXED);
-
+    float outRms = SFAQRmsPlanes(state->planes, frames, state->channels);
     __atomic_store_n(&gLastStep, SF_STEP_WRITE, __ATOMIC_RELAXED);
-    if (!SFWriteFloatToBuffer(state, buffer, frames)) {
-        __atomic_store_n(&state->bypassReason, SF_AQ_REASON_CONVERT_FAILED, __ATOMIC_RELEASE);
+    if (!SFWriteFloatToBuffer(state, buffer, frames)) {        __atomic_store_n(&state->bypassReason, SF_AQ_REASON_CONVERT_FAILED, __ATOMIC_RELEASE);
         __atomic_add_fetch(&state->bypassed, 1, __ATOMIC_RELAXED);
         SFCommitPermanentBypass(state, SF_AQ_REASON_CONVERT_FAILED);
         return;
     }
 
+    SFMeterPublish(inRms, outRms);
     state->sampleTime += frames;
     uint64_t elapsed = SFNowMicros() - started;
     if (elapsed > SF_AQ_TIMEOUT_US) {
@@ -699,7 +639,6 @@ static void SFDisposeUnpublishedState(SF_AQState *state) {
     free(state->scratch);
     free(state->planes);
     for (UInt32 c = 0; c < SF_AQ_MAX_CHANNELS; c++) {
-        free(state->delayBuffer[c]);
         for (int k = 0; k < SF_COMB_COUNT; k++) {
             free(state->combBuffer[c][k]);
         }
@@ -756,7 +695,7 @@ static SF_AQState *SFPrepareState(AudioQueueRef queue) {
     state->channels = asbd.mChannelsPerFrame;
     state->maxFrames = SF_AQ_MAX_FRAMES;
     state->sampleTime = 0;
-    state->delayCapacity = (UInt32)(asbd.mSampleRate * 2.05f) + 4;
+    state->limiterGain = 1.0f;
 
     size_t scratchCount = (size_t)state->maxFrames * state->channels;
     state->scratch = calloc(scratchCount, sizeof(float));
@@ -767,7 +706,6 @@ static SF_AQState *SFPrepareState(AudioQueueRef queue) {
     }
     for (UInt32 c = 0; c < state->channels; c++) {
         state->planes[c] = state->scratch + (size_t)c * state->maxFrames;
-        state->delayBuffer[c] = calloc(state->delayCapacity, sizeof(float));
     }
 
     static const float combMs[SF_AQ_MAX_CHANNELS][SF_COMB_COUNT] = {
@@ -793,7 +731,6 @@ static SF_AQState *SFPrepareState(AudioQueueRef queue) {
 
     BOOL allocationFailed = NO;
     for (UInt32 c = 0; c < state->channels; c++) {
-        if (!state->delayBuffer[c]) allocationFailed = YES;
         for (int k = 0; k < SF_COMB_COUNT; k++) {
             if (!state->combBuffer[c][k]) allocationFailed = YES;
         }
@@ -811,10 +748,9 @@ static SF_AQState *SFPrepareState(AudioQueueRef queue) {
     SFApplySettingsToState(state);
     __atomic_store_n(&state->active, 1, __ATOMIC_RELEASE);
     SFPublishState(state);
-    SFLog(@"AQ DSP state ready sr=%.0f bits=%u ch=%u maxFrames=%u delayCap=%u",
+    SFLog(@"AQ DSP state ready sr=%.0f bits=%u ch=%u maxFrames=%u",
           asbd.mSampleRate, (unsigned)asbd.mBitsPerChannel,
-          (unsigned)state->channels, (unsigned)state->maxFrames,
-          (unsigned)state->delayCapacity);
+          (unsigned)state->channels, (unsigned)state->maxFrames);
     return state;
 }
 
@@ -953,96 +889,6 @@ static void SFExceptionHandler(NSException *exception) {
         SFLog(@"AQ fishhook bound %d/4 symbols (enq=%p start=%p dis=%p set=%p) takeover=%s",
               bound, gOriginalEnqueue, gOriginalStart, gOriginalDispose,
               gOriginalSetProperty, gHooksAvailable ? "enabled" : "abandoned");
-        [self startStatsTimer];
-    });
-}
-
-+ (NSString *)realtimeStatusText {
-    if (![SFEffectSettings sharedSettings].applyToPlayback) {
-        return @"已关闭";
-    }
-    NSString *auOpen = [SFAudioUnitProcessor activeStatusText];
-    if (auOpen.length > 0) {
-        return auOpen;
-    }
-    NSString *douyinStatus = [SFDouyinProcessor statusText];
-    if (douyinStatus.length > 0) {
-        return douyinStatus;
-    }
-    if ([SFAudioUnitProcessor isDouyinTarget]) {
-        NSString *auIdle = [SFAudioUnitProcessor idleStatusText];
-        if (auIdle.length > 0) {
-            return auIdle;
-        }
-    }
-    NSString *avStatus = [SFAVPlayerProcessor statusText];
-    if (avStatus.length > 0 && ![avStatus isEqualToString:@"已关闭"]) {
-        return avStatus;
-    }
-    if (!gOriginalEnqueue || !gOriginalStart) {
-        return [NSString stringWithFormat:@"直通：符号 %d/4", gBoundSymbols];
-    }
-    if (!__atomic_load_n(&gStartSeen, __ATOMIC_ACQUIRE)) {
-        // No AudioQueue has ever started: report which AVPlayer step is missing
-        // instead of parking on the AudioQueue reason.
-        NSString *diagnostic = [SFAVPlayerProcessor noStateDiagnostic];
-        if (diagnostic.length > 0) {
-            return diagnostic;
-        }
-        return @"直通：未捕获 AVPlayer";
-    }
-    BOOL anyState = NO;
-    BOOL anyOn = NO;
-    BOOL anyGray = NO;
-    int permanentReason = 0;
-    for (int i = 0; i < SF_AQ_MAX_STATES; i++) {
-        SF_AQState *state = __atomic_load_n(&gStates[i], __ATOMIC_ACQUIRE);
-        if (!state) continue;
-        anyState = YES;
-        if (__atomic_load_n(&state->permanentBypass, __ATOMIC_ACQUIRE)) {
-            permanentReason = __atomic_load_n(&state->bypassReason, __ATOMIC_RELAXED);
-        }
-        if (__atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE)) anyOn = YES;
-        if (__atomic_load_n(&state->grayFramesRemaining, __ATOMIC_ACQUIRE) > 0) anyGray = YES;
-    }
-    if (permanentReason) {
-        if (permanentReason == SF_AQ_REASON_TIMEOUT) return @"已停用：回调超时";
-        if (permanentReason == SF_AQ_REASON_GRAY_FAILED) return @"已停用：自检失败";
-        return @"已停用：处理失败";
-    }
-    if (anyGray) return @"直通：灰度自检中";
-    if (anyOn && anyState) return @"打开";
-    if (anyState && !anyOn) return @"直通：无已启用效果";
-    if (gLastFormatAttempted && !gLastFormatSupported) {
-        NSString *detail = @"格式不支持";
-        if (gLastFormatID != kAudioFormatLinearPCM) {
-            detail = @"直通：非 PCM";
-        } else {
-            detail = [NSString stringWithFormat:@"直通：格式不支持（%@%dbit/%dch）",
-                      gLastFormatPlanar ? @"planar " : @"", gLastFormatBits, gLastFormatChannels];
-        }
-        return detail;
-    }
-    NSString *auIdle = [SFAudioUnitProcessor idleStatusText];
-    if (auIdle.length > 0) {
-        return auIdle;
-    }
-    return @"直通：等待 AudioQueueStart";
-}
-
-static NSTimer *gStatsTimer;
-static int gLastLoggedStep = -1;
-
-+ (void)startStatsTimer {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            gStatsTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                           target:[SFAudioQueueProcessor class]
-                                                         selector:@selector(logStats)
-                                                         userInfo:nil
-                                                          repeats:YES];
-        });
     });
 }
 
@@ -1050,36 +896,6 @@ static int gLastLoggedStep = -1;
     for (int i = 0; i < SF_AQ_MAX_STATES; i++) {
         SF_AQState *state = __atomic_load_n(&gStates[i], __ATOMIC_ACQUIRE);
         if (state) SFApplySettingsToState(state);
-    }
-}
-
-+ (void)logStats {
-    int step = __atomic_load_n(&gLastStep, __ATOMIC_RELAXED);
-    if (step != gLastLoggedStep) {
-        gLastLoggedStep = step;
-        SFLog(@"AQ step=%d", step);
-    }
-    uint64_t hits = __atomic_load_n(&gHookHits, __ATOMIC_RELAXED);
-    BOOL anyState = NO;
-    for (int i = 0; i < SF_AQ_MAX_STATES; i++) {
-        SF_AQState *state = __atomic_load_n(&gStates[i], __ATOMIC_ACQUIRE);
-        if (!state) continue;
-        anyState = YES;
-        uint64_t processed = __atomic_load_n(&state->processed, __ATOMIC_RELAXED);
-        uint64_t bypassed = __atomic_load_n(&state->bypassed, __ATOMIC_RELAXED);
-        uint64_t total = __atomic_load_n(&state->totalMicros, __ATOMIC_RELAXED);
-        uint64_t maximum = __atomic_load_n(&state->maxMicros, __ATOMIC_RELAXED);
-        int on = __atomic_load_n(&state->realtimeOn, __ATOMIC_ACQUIRE);
-        int permanent = __atomic_load_n(&state->permanentBypass, __ATOMIC_ACQUIRE);
-        int gray = __atomic_load_n(&state->grayFramesRemaining, __ATOMIC_ACQUIRE);
-        int reason = __atomic_load_n(&state->bypassReason, __ATOMIC_RELAXED);
-        double average = processed ? (double)total / (double)processed : 0.0;
-        SFLog(@"AQ stats hits=%llu processed=%llu bypassed=%llu on=%d permanent=%d gray=%d avgUs=%.1f maxUs=%llu reason=%s",
-              hits, processed, bypassed, on, permanent, gray, average,
-              maximum, SFReasonName(reason));
-    }
-    if (!anyState && hits > 0) {
-        SFLog(@"AQ stats hits=%llu states=0 (format unsupported or no AudioQueueStart yet)", hits);
     }
 }
 

@@ -21,6 +21,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (UIImage *)roundThumbImage;   // 16x16 gray circle, same as the original
 
+// Shared pill styling for preset / quick-preset buttons.
++ (void)stylePresetButton:(UIButton *)button selected:(BOOL)selected;
+// Secondary action button (e.g. "保存为自定义预设").
++ (void)styleSecondaryButton:(UIButton *)button;
+
 @end
 
 NS_ASSUME_NONNULL_END
